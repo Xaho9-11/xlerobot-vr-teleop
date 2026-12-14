@@ -22,9 +22,17 @@ The [encoder](robot/console/encoding.py) breaks a demonstration into phases and 
 
 ## Inside the console
 
-![XLeRobot digital twin between the teleoperation settings and joint telemetry, shown with the hardware disconnected.](docs/images/digital-twin.jpg)
+### Robot view
 
-During a session the operator sees the head camera with two wrist views. The researcher can select an arm, follow the robot’s pose, start a recording and mark events from the browser. During review, the same console can play back a recording in the digital twin without moving the physical arms.
+Select an arm, check the target zone and follow the robot’s pose in the digital twin. The panel on the right shows individual joint positions when the hardware is connected.
+
+![Dark Robot view showing the digital twin, target zone, teleoperation settings and joint controls.](docs/images/digital-twin.png)
+
+### Playback view
+
+Scrub through a recording to compare the third-person view with the head and wrist cameras. The timeline lets you mark events frame by frame without moving the physical arms.
+
+![Dark Data view showing the researcher's own P00 demonstration with four synchronised camera views and an event timeline.](docs/images/playback.png)
 
 The console opens in **dark mode** with English labels on a fresh browser profile. Use the theme and language controls to switch to light mode or Chinese. Preferences stay in the browser.
 
