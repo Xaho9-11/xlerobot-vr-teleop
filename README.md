@@ -1,42 +1,59 @@
-# XLeRobot VR Teleoperation and Demonstration Recording
+# XLeRobot VR Teleoperation
 
-A complete teleoperation and data-collection stack for the [XLeRobot](https://github.com/Vector-Wangel/XLeRobot)
-(two SO-101 arms and a 2-DoF camera head on an IKEA RÅSKOG cart with a three-omniwheel base). An operator in a
-Meta Quest 3 drives both arms and the head; the system records synchronised robot, headset and camera data,
-detects study events, and exports demonstrations to [LeRobot](https://github.com/huggingface/lerobot) for policy
-learning (ACT).
+![Show the robot how. A Quest controller and a robot gripper lifting a napkin.](docs/images/show-the-robot-how.jpg)
 
-It is the research platform of my MSc Final Master Project (Industrial Design, TU Eindhoven), which investigates
-how non-experts can teach a robot their preferred way of performing a task through first-person VR teleoperation,
-and how these demonstrations can be encoded into reusable behaviour patterns. It is a research prototype: it runs
-every day on one robot, but it has not been packaged as a product.
+**Control a physical [XLeRobot](https://github.com/Vector-Wangel/XLeRobot) from a Meta Quest 3, then review the same movement from four camera angles.** The robot turns its camera head as you look around. A browser console shows the digital twin, joint data and recording timeline.
+
+[Set up the robot](docs/setup.md) · [Explore the architecture](docs/architecture.md) · [Inspect a recording](docs/recording-format.md) · [Read the Demo Day study](docs/demo-day.md)
+
+## Your Robot, Your Way
+
+When a robot brings someone a tissue, a pause might give them time to reach for it. It might also be the moment the operator struggled with the controls. **How can we tell which details someone wants the robot to repeat?**
+
+I built this platform for my MSc design research at TU/e Industrial Design and presented it at Demo Day in December 2026. Sixteen people used VR to demonstrate the same task in a relaxed situation and an urgent one. They watched their movements from across the table, tried changes and explained what they wanted to keep.
+
+![Four-camera review in the browser console, with the third-person view enlarged and head and wrist views alongside.](docs/images/playback.jpg)
+
+*Researcher calibration run. The timeline links the view from across the table to the head and wrist cameras. The screenshots show the English Demo Day interface. The UI in this checkout is in Chinese.*
+
+The [study walkthrough](docs/demo-day.md) shows how the research prototype links a demonstrator’s explanation to a movement and reconstructs it from a five-layer behaviour pattern. This repository contains the teleoperation, recording and review software. The experimental encoder and study data are separate.
+
+## Inside the console
+
+![XLeRobot digital twin between the teleoperation settings and joint telemetry, shown with the hardware disconnected.](docs/images/digital-twin.jpg)
+
+During a session the operator sees the head camera with two wrist views. The researcher can select an arm, follow the robot’s pose, start a recording and mark events from the browser. During review, the same console can play back a recording in the digital twin without moving the physical arms.
 
 ## What it does
 
-| | |
+| Component | Capabilities |
 |---|---|
 | **VR teleoperation** | Joint-correspondence arm mapping (the operator's upper arm, elbow and wrist map onto the robot's joints, so a stretched arm gives a stretched robot arm), clutch on the grip, gripper on the trigger, head follows the headset. One-gesture body calibration. ~50 Hz control loop. |
 | **Headset view** | Head camera with both wrist cameras as picture-in-picture, streamed over WebRTC (H.264) to a patched Quest app; a minimal HUD for calibration prompts, recording state and confirmations. |
 | **Robot core** | One process owns both servo buses: mode machine (idle → hold → ready → teleop → fold), smooth glides, fixed fold pose, joint limits, tracking-error stop, software e-stop. |
 | **Console** | Browser UI with a live digital twin (URDF + MJCF in three.js), joint telemetry, recording controls, playback of recordings in the twin with synchronised videos, post-hoc event marking, export and training jobs. |
-| **Recording** | Lossless research record per episode: robot state at the control rate, every headset message, events, and four cameras (head, two wrists, third-person) with per-frame capture times on one clock. |
+| **Recording** | Per-episode research record: robot state at the control rate, every headset message, events, and four cameras (head, two wrists, third-person) with per-frame capture times on one clock. |
 | **Events** | Automatic study events, e.g. *arrived above the target* from forward kinematics and a calibrated zone, with hysteresis and dwell so edge jitter cannot create duplicates; manual and post-hoc marks kept separate from the raw record. |
 | **Phone remote** | Large e-stop and long-press recording control for the experimenter's seat. |
-| **Learning** | Export to LeRobot datasets; ACT training on the robot laptop with a live training page; offline evaluation of predicted vs. recorded actions. |
+| **Optional learning tools** | Export to LeRobot datasets; ACT training on the robot laptop with a live training page; offline evaluation of predicted vs. recorded actions. |
 
 ## Architecture
 
-```
- Meta Quest 3 ──pose/buttons (WebSocket :8000)──▶ robot core ──▶ 2 × STS3215 servo buses (arms, head)
-      ▲                                              │  ▲
-      └──── WebRTC video + HUD (:8443) ◀── video daemon │  └── commands ◀── console server (:8080) ◀── browser / phone
-                 ▲  cameras ×4                        └── state (:8770, local) ──▶ console server
-                 └── recording control (:8771, local) ◀── robot core
- training page (:8090) ◀── LeRobot ACT runs (background jobs started from the console)
+The demo uses two SO-101 arms and a pan–tilt camera head on an IKEA RÅSKOG cart. The base stays stationary during the study.
+
+```mermaid
+flowchart LR
+    Q[Quest 3] -->|Head pose and controllers| C[Robot core]
+    C -->|Joint targets| A[Arms and head]
+    V[Four cameras] --> S[Video service]
+    S -->|Head and wrist views| Q
+    C -->|State and events| R[Episode]
+    S -->|Timestamped video| R
+    R -->|Review| B[Browser console]
+    B -->|Controls| C
 ```
 
-All processes run on the robot's onboard laptop (Ubuntu 24.04, RTX 3060 Laptop) as systemd user services and
-start on boot. Details: [docs/architecture.md](docs/architecture.md).
+Four user services run on the onboard Ubuntu laptop. See [architecture](docs/architecture.md) for ports, processes and data flow, and [hardware notes](docs/hardware-notes.md) for the physical build.
 
 ## Repository layout
 
@@ -61,8 +78,7 @@ fetch the web libraries, enable the four services, and build the Quest app with 
 
 ## Data and privacy
 
-The repository contains code only. No recordings, datasets, logs or participant data are included; the recorder
-writes them to the robot laptop (`~/fmp_data`) and they never leave the local network unless you move them.
+The images show project artwork, the console and the researcher’s own calibration run. Participant recordings, interviews and datasets are excluded. The recorder writes to `~/fmp_data` on the robot laptop. Keep recordings and exports outside the Git checkout.
 
 ## Status and limitations
 
