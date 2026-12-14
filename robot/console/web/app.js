@@ -1,6 +1,7 @@
 // Console page: state stream -> UI + digital twin; buttons -> commands. console-architecture.md, 2026-11-10.
 import { createTwin } from './twin.js';
 import { createDataPanel } from './datapanel.js';
+import { createDemo } from './demo.js';  // Demo Day show mode (2026-12-09)
 
 const $ = (s) => document.querySelector(s);
 const MODES = [['idle', '空闲'], ['hold', '保持'], ['ready', '就绪'], ['teleop', '遥操作'], ['fold', '收回']];
@@ -23,6 +24,7 @@ addEventListener('resize', fitUI); fitUI();
 $('#nav-train').href = `http://${location.hostname}:8090`;
 
 const send = (cmd, arg) => ws && ws.readyState === 1 && ws.send(JSON.stringify({ type: 'cmd', cmd, arg }));
+const demo = createDemo({ send, refresh: () => dataPanel?.episodesChanged() });
 document.querySelectorAll('[data-cmd]').forEach((b) => b.addEventListener('click', () => send(b.dataset.cmd)));
 $('#next').addEventListener('click', (e) => send(e.currentTarget.dataset.cmd));
 $('#fold-set').addEventListener('click', () => {  // core fold_set (2026-11-13): fixed target of "stop and fold"
@@ -84,7 +86,7 @@ function renderRec(r) {
     el.disabled = r.on;
   }
   const m = r.on ? null : r.last;
-  const key = m ? `${m.episode}|${m.final}|${m.repeat_of_final}|${m.discarded}|${m.reason}|${m.t_end}` : '';
+  const key = m ? `${m.episode}|${m.final}|${m.repeat_of_final}|${m.repeat_of}|${m.discarded}|${m.reason}|${m.t_end}` : '';
   if (key === lastEp) return;  // only rebuild when the last episode changed (keeps the reason input editable)
   lastEp = key;
   if (!m) { $('#rec-last').innerHTML = ''; return; }
@@ -92,7 +94,7 @@ function renderRec(r) {
   $('#rec-last').innerHTML = `<div>上一条：第 ${m.episode} 条 · ${m.scenario} v${m.version} · ${dur}</div>
     <div class="chips">
       <button class="chip ${m.final ? 'on' : ''}" data-flag="final">最终版本</button>
-      <button class="chip ${m.repeat_of_final ? 'on' : ''}" data-flag="repeat_of_final">最终版本的重复</button>
+      <button class="chip ${m.repeat_of_final ? 'on' : ''}" data-flag="repeat_of_final" title="先在“数据”里给被选中的版本标“最终版本”，这里会自动对应">最终版本的重复${m.repeat_of_final ? (m.repeat_of ? ` · v${m.repeat_of}` : ' · 未找到最终版本') : ''}</button>
       <button class="chip bad ${m.discarded ? 'on' : ''}" data-flag="discarded">作废</button>
     </div>
     <input id="f-reason" placeholder="修改 / 重录理由" value="${(m.reason || '').replace(/"/g, '&quot;')}">`;
@@ -179,6 +181,7 @@ function render(s) {
   rb.title = s.mode === 'ready' ? '' : '先上扭矩并展开到就绪姿态';
 
   renderRec(s.rec);
+  demo.onState(s);
   if (!playback?.active) renderZone(s.zone, s.rec);
   else twin?.setZone?.(null);  // the zone belongs to the live pose, not to the replayed one
   if (s.rec && !s.rec.on && s.rec.last && s.rec.last.t_end !== window.__lastListed) { window.__lastListed = s.rec.last.t_end; dataPanel?.episodesChanged(); }

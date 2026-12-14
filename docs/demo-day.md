@@ -49,6 +49,6 @@ For a person who wanted the robot to pause before release, a useful check is whe
 | What gets stored during a demonstration | [Recorder](../robot/console/recorder.py) |
 | How the console replays an episode | [Playback interface](../robot/console/web/playback.js) |
 
-The five-layer encoder is part of the separate research prototype. The optional ACT training tools in this repository support a different workflow.
+[Run the motion encoder](encoding.md) to reproduce the executable layers and inspect a comparison report. The optional ACT training tools support a separate workflow. Intent annotations come from human review.
 
 [Back to the project](../README.md) · [Hardware](hardware-notes.md) · [Setup](setup.md)

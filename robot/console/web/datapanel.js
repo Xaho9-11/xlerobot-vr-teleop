@@ -15,13 +15,20 @@ const ARMS = { left: '左臂', right: '右臂', both: '双臂' };
 const JOB = { running: ['进行中', 'accent'], done: ['完成', 'muted'], failed: ['失败', 'danger'], cancelled: ['已取消', 'muted'] };
 const sessionLabel = (s) => { const m = /^(\d{4})(\d{2})(\d{2})_(.+)$/.exec(s); return m ? `${+m[2]}月${+m[3]}日 · ${m[4]}` : s; };
 const epTitle = (e) => `#${String(e.episode).padStart(3, '0')} ${esc(e.scenario)}<span class="ver">v${e.version}</span>`;
-const tags = (e) => [e.final && '<i class="tag accent">最终</i>', e.repeat_of_final && '<i class="tag">重复</i>',
-  e.discarded && '<i class="tag danger">作废</i>'].filter(Boolean).join('');
+const tags = (e) => [e.final && `<i class="tag ${e.final_conflict ? 'danger' : 'accent'}">${e.final_conflict ? '最终版本不唯一' : '最终'}</i>`,
+  e.repeat_of_final && (e.repeat_of ? `<i class="tag">重复 v${e.repeat_of}</i>` : '<i class="tag danger">重复 · 未对应版本</i>'),
+  e.substitutes_final && '<i class="tag accent">代替最终版本</i>',
+  e.discarded && '<i class="tag danger">作废</i>',
+  e.replay_source && `<i class="tag">${e.replay_source === 'reconstruction' ? '回放·重建' : '回放·原始'}</i>`,
+  e.encoded && '<i class="tag accent">已编码</i>'].filter(Boolean).join('');
 
 export function createDataPanel({ twin, send, host }) {
   const st = { tab: 'rec', page: null, episodes: [], free: null, trash: [], datasets: [], jobs: [], sel: new Set(), msg: '' };
-  const playback = new Playback({ twin, onClose: () => { if (st.page?.type === 'episode') { st.page = null; render(); } } });
+  const playback = new Playback({ twin, onClose: () => { if (st.page?.type === 'episode') { st.page = null; render(); restoreScroll(); } } });
   let visible = false, timer = null;
+  // list scroll position per tab, restored when coming back from a recording (user request 2026-12-04)
+  const listScroll = {};
+  const restoreScroll = () => { host.scrollTop = st.page ? 0 : (listScroll[st.tab] || 0); };
 
   // ---------------------------------------------------------------- data
   async function load(what = ['episodes', 'datasets', 'jobs']) {
@@ -44,20 +51,23 @@ export function createDataPanel({ twin, send, host }) {
       poll();
     }, st.jobs.some((j) => j.state === 'running') ? 2000 : 8000);
   }
-  const isTyping = () => host.contains(document.activeElement) && /INPUT|TEXTAREA/.test(document.activeElement.tagName);
+  const isTyping = () => host.contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
 
   // ---------------------------------------------------------------- navigation
   function go(page) {
+    if (!st.page && page) listScroll[st.tab] = host.scrollTop;
     if (st.page?.type === 'episode' && page?.type !== 'episode') playback.close();
     st.page = page; st.msg = '';
     render();
     if (page?.type === 'episode') {
       const e = st.episodes.find((x) => x.id === page.id);
-      if (e) playback.open(e).then((ok) => { const ph = $('#pb-videos', host); if (ok && ph) ph.replaceWith(playback.videoGrid()); if (ok) renderMarks(); });
+      if (e) playback.open(e).then((ok) => { const ph = $('#pb-videos', host); if (ok && ph) ph.replaceWith(playback.videoGrid()); if (ok) { renderMarks(); renderIntent(); } });
+      if (e) renderEncoding(e);
+      if (e && !e.replay_of) loadIntent(e.id);
     }
-    host.scrollTop = 0;
+    restoreScroll();
   }
-  function tab(t) { st.tab = t; go(null); }
+  function tab(t) { if (!st.page) listScroll[st.tab] = host.scrollTop; st.tab = t; go(null); }
 
   // ---------------------------------------------------------------- render
   function render() {
@@ -73,6 +83,7 @@ export function createDataPanel({ twin, send, host }) {
     else body = { rec: listEpisodes, ds: listDatasets, jobs: listJobs }[st.tab]();
     host.innerHTML = (p ? '' : tabs) + body;
     if (p?.type === 'episode' && playback.active) { $('#pb-videos', host).replaceWith(playback.videoGrid()); renderMarks(); }
+    if (p?.type === 'episode') { const ce = st.episodes.find((x) => x.id === p.id); if (ce) renderEncoding(ce); renderIntent(); }
   }
 
   const back = (label) => `<button class="txt back" data-go="back">← ${label}</button>`;
@@ -105,7 +116,12 @@ export function createDataPanel({ twin, send, host }) {
         <div class="row-meta">${esc(sessionLabel(e.session))} · ${e.cams.length} 路视频 · ${e.mb} MB</div></div>
       <div id="pb-videos"></div>
       <div class="dp-label"><span>事后补标</span><span class="hint">←/→ 逐帧 · Shift 1 秒 · 点画面放大</span></div>
-      <div id="post-marks"><p class="hint">加载中…</p></div>
+      <div class="pm-stack"><div id="post-marks"><p class="hint">加载中…</p></div>
+        ${e.replay_of ? '' : `<div id="span-box" data-id="${esc(e.id)}"></div>`}</div>
+      ${e.replay_of ? '' : `<div class="dp-label"><span>夹爪开合与本意</span><span class="hint">本意按参与者自述填写</span></div>
+      <div id="intent-box" data-id="${esc(e.id)}"><p class="hint">加载中…</p></div>`}
+      ${e.replay_of ? '' : `<div class="dp-label"><span>编码重建</span><span class="hint">Part B / C</span></div>
+      <div id="enc-box" data-id="${esc(e.id)}"><p class="hint">加载中…</p></div>`}
       <div class="dp-label"><span>事件</span><span class="hint">点击跳转</span></div>
       <div id="ev-list"></div>
       <div class="dp-label"><span>标注</span>${e.edits ? `<span class="hint">已修改 ${e.edits} 次</span>` : ''}</div>
@@ -118,6 +134,9 @@ export function createDataPanel({ twin, send, host }) {
           <button type="button" class="toggle ${e.final ? 'on' : ''}" data-flag="final">最终版本</button>
           <button type="button" class="toggle ${e.repeat_of_final ? 'on' : ''}" data-flag="repeat_of_final">重复</button>
           <button type="button" class="toggle danger ${e.discarded ? 'on' : ''}" data-flag="discarded">作废</button></div></div>
+        ${e.repeat_of_final ? `<label class="field"><span>重复的是</span><input name="repeat_of" value="${esc(e.repeat_of ?? '')}" inputmode="numeric" placeholder="被选中的版本号"></label>
+        <div class="field"><span>例外</span><div class="toggles">
+          <button type="button" class="toggle ${e.substitutes_final ? 'on' : ''}" data-flag="substitutes_final" title="仅当选中那一遍不能用（录制故障或未完成放置）时使用，理由里写明原因">代替最终版本</button></div></div>` : ''}
         <label class="field"><span>理由</span><input name="reason" value="${esc(e.reason)}" placeholder="修改 / 重录理由"></label>
         <label class="field tall"><span>备注</span><textarea name="note" rows="3">${esc(e.note)}</textarea></label>
         <div class="form-actions"><button type="submit" class="btn main">保存</button><span class="msg">${esc(st.msg)}</span>
@@ -133,6 +152,290 @@ export function createDataPanel({ twin, send, host }) {
   const SRC = { auto: '自动', researcher: '手动', post: '补标' };
   const fmt1 = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${(s % 60).toFixed(1).padStart(4, '0')}`;
   playback.onSeek = (t) => host.querySelectorAll('.mk-cur').forEach((x) => { x.textContent = fmt1(t); });
+  // one card pattern for every post-hoc mark (2026-12-04, user: the three marks are parallel and should look it):
+  // title + status tag / one muted line / optional body / one row of buttons (.btn sm; the main action on the right)
+  const card = ({ title, tag = '', sub = '', body = '', actions = '', cls = '' }) => `<section class="pm-card ${cls}">
+      <header class="pm-head"><span class="pm-title">${title}</span>${tag}</header>
+      ${sub ? `<p class="pm-sub">${sub}</p>` : ''}${body}
+      ${actions ? `<div class="pm-actions">${actions}</div>` : ''}</section>`;
+  const cur = () => `<span class="mk-cur">${fmt1(playback.t)}</span>`;
+  // ---------------------------------------------------------------- encoding (Part B / C, 2026-11-24)
+  // encoding.py: phases + pauses (symbolic) and one DMP per phase (joint space); the robot can replay either the
+  // original commands or the reconstruction built from the encoding alone, each recording itself for Part C.
+  async function renderEncoding(e) {
+    const box = $('#enc-box', host);
+    if (!box || box.dataset.id !== e.id) return;
+    if (e.encode_locked) {  // research line 11-25
+      box.innerHTML = '<p class="hint">编码规则冻结之前，不对正式参与者的录制编码，也不显示重建结果（研究线 11-25）。现在只录制和补标。</p>';
+      return;
+    }
+    let r = null;
+    if (e.encoded) r = await fetch(`/data/${e.id}/encoding/report.json`, { cache: 'no-store' }).then((x) => (x.ok ? x.json() : null)).catch(() => null);
+    if (!$('#enc-box', host) || $('#enc-box', host) !== box) return;
+    const row = (k, a, b) => `<div class="evrow"><b>${k}</b><span>${a ?? '—'}</span><i class="tag">${b ?? '—'}</i></div>`;
+    const o = r?.original, c = r?.reconstruction;
+    box.innerHTML = `
+      ${r ? `<p class="hint">基函数 ${r.basis} 个/段 · 手臂关节平均重建误差 ${r.rmse_arm_mean_deg}° · 左为原始，右为重建</p>
+        ${row('总时长', `${o.total} s`, `${c.total} s`)}
+        ${['Reach', 'Approach', 'Place', 'Retreat'].map((p) => row(p, `${o.phase_durations[p]} s`, `${c.phase_durations[p]} s`)).join('')}
+        ${row('停顿', `${o.pauses} 次 ${o.pause_total} s`, `${c.pauses} 次 ${c.pause_total} s`)}
+        ${row('路径', `${o.path_length_m} m`, `${c.path_length_m} m`)}
+        ${row('最大高度', `${o.max_height_m} m`, `${c.max_height_m} m`)}
+        ${r.edits?.length ? `<p class="hint">人工调整 ${r.edits.length} 次（见 encoding.json）</p>` : ''}`
+        : `<p class="hint">${e.encoded ? '读取报告失败' : '还没有编码。生成后可在机器人上回放重建。'}</p>`}
+      <div class="pm-actions">
+        <button class="txt" data-enc="make">${e.encoded ? '重新生成编码' : '生成编码重建'}</button>
+        <button class="txt" data-enc="original">回放原始指令并录制</button>
+        <button class="btn sm main" data-enc="reconstruction" ${e.encoded ? '' : 'disabled'}>回放编码重建并录制</button>
+      </div>
+      <p class="hint">回放需要机器人处于“就绪”（已展开）状态；两种回放会各自生成一条带“回放”标签的录制。</p>`;
+  }
+  async function encAction(kind) {
+    const e = st.episodes.find((x) => x.id === st.page?.id);
+    if (!e) return;
+    if (kind === 'make') {
+      try { await post('/api/encode', { id: e.id }); await load(['jobs']); alert('已加入任务，完成后重新打开这条录制查看结果。'); }
+      catch (err) { alert('失败：' + err.message); }
+      return;
+    }
+    const what = kind === 'reconstruction' ? '编码重建' : '原始指令';
+    if (e.repeat_of_final && !e.substitutes_final && !confirm('这是最终版本“重复的那一遍”。按研究线规定，它只做离线编码，不上真机、不进 Part C。\n仍要在机器人上回放吗？（例如只是测试）')) return;
+    if (!confirm(`让机器人回放 #${e.episode} 的${what}并录制？\n机器人会先移到起始姿态，再按原速执行。请确认手臂周围没有人和障碍物。`)) return;
+    send('replay', { episode: e.id, source: kind, record: true });
+  }
+
+  // ---------------------------------------------------------------- gripper cycles + intent (2026-11-24/25)
+  // Research line: every close-open of the gripper is kept; the operational class comes from encoding.py
+  // (encoding/cycles.json). Names (research line 2026-11-25): the pair that carries the object is "抓起 / 放下"
+  // (grasp / release); every other close-open is "开合" (gripper cycle) with its phase, shown as "开合 · Place" -
+  // no "有效抓取 / 尝试 / 重抓". The INTENT level is the participant's own account and starts EMPTY - never
+  // pre-filled from the class. Spans live in annotations.json["segments"].
+  const PH = { before: '开始前', after: '结束后' };
+  const clsOf = (c) => ({ attempt: 'cycle', regrasp: 'cycle' }[c.class] || c.class);  // files written before 11-26
+  // v3 (research line 2026-11-26): events by the object, each with its arm - "抓起 · 左", "换手 → 放下 · 右",
+  // "开合 · Place · 左"
+  const ARM_CN = { left: '左', right: '右' };
+  const clsLabel = (c) => {
+    const k = clsOf(c), a = ARM_CN[c.side] ? ` · ${ARM_CN[c.side]}` : '';
+    if (k === 'grasp') return [`${c.release || c.side == null ? '抓起 / 放下' : '抓起'}${a}`, 'accent'];
+    if (k === 'handover') return [`换手${c.release ? ' → 放下' : ''}${a}`, 'accent'];
+    if (k === 'cycle') return [`开合 · ${PH[c.phase] || c.phase || '—'}${a}`, ''];
+    if (k === 'pending') return [`待确认${a}`, 'danger'];
+    return ['未分类', ''];
+  };
+  const LEVELS = [['', '本意未填'], ['intended', '有意'], ['probably', '可能有意'], ['unsure', '不确定'], ['unintended', '无意']];
+  const intent = { id: null, cycles: null, error: null, segs: [], draft: {}, heads: null };
+  // spans replaced when head annotations moved from raw movements to head events (2026-12-07) stay in the file only
+  const live = (segs) => (segs || []).filter((s) => !s.superseded);
+  // a span belongs to head movement h when stored with head = h.n, or (older spans) when it covers exactly that movement
+  // matched by time only, so the link survives re-encoding (a trimmed start renumbers the movements); a span whose
+  // movement no longer exists falls back to "其他时间段" and is not lost
+  const headOf = (s, T0) => s.cycle == null && T0 != null ? (intent.heads || []).find((h) =>
+    Math.abs(s.t0 - (T0 + h.t_start)) < 0.02 && Math.abs(s.t1 - (T0 + h.t_start + h.duration)) < 0.02)?.n : undefined;
+  // levels pre-filled from the interview transcripts (2026-12-04, user decision) carry draft: true until the user
+  // changes the level or writes the evidence - any save through the console drops the flag (server rebuilds the span)
+  // the user does not want a confirmation step (an unchanged pre-filled level counts as accepted), so nothing is shown;
+  // the flag stays in the data only, to report which levels were pre-filled and which were changed
+  const draftTag = () => '';
+  const whyCn = (w) => esc((w || '')
+    .replace(/^held ([\d.]+) s but moved only (\d+) cm$/, '闭合 $1 s，但只移动 $2 cm，需人工确认')
+    .replace(/^moved (\d+) cm in only ([\d.]+) s$/, '$2 s 内移动了 $1 cm，需人工确认')
+    .replace(/^also meets both grasp thresholds$/, '也满足“抓起”的两个阈值，需人工确认')
+    .replace(/^possible handover \(more than one candidate\)$/, '可能是换手（不止一个候选），需人工确认')
+    .replace(/^closed and moving while the other arm carried the object$/, '另一只手运送物品时，这只手也闭合并移动，需人工确认')
+    .replace(/^set by hand$/, '人工判定（理由见 encoding.json）').replace(/^chosen by hand$/, '人工选定（理由见 encoding.json）'));
+  async function loadIntent(id) {
+    const f = (n) => fetch(`/data/${id}/${n}`, { cache: 'no-store' }).then((x) => (x.ok ? x.json() : null)).catch(() => null);
+    const [c, a, r] = await Promise.all([f('encoding/cycles.json'), f('annotations.json'), f('encoding/report.json')]);
+    // head movements (2026-12-04, user: head details must not be missed) come from encoding.json, only when the
+    // current encoding succeeded; numbered from 1 in time order
+    const enc = c && c.ok ? await f('encoding/encoding.json') : null;
+    // decisions kept while the encoding still fails (encoding.py, 2026-12-04): shown so they do not look ignored
+    const pend = c && !c.ok ? await f('encoding/pending_edits.json') : null;
+    // head EVENTS (head_events.py, 2026-12-07 rule): merged, thresholded, with the receiver zone; raw movements only
+    // when no event file exists yet
+    const hev = c && c.ok ? await f('encoding/head_events.json') : null;
+    Object.assign(intent, { id, cycles: c ? c.cycles : null, error: c && !c.ok ? c.error : null, segs: live(a?.segments),
+      edits: (c && c.ok && r?.edits) || [],
+      heads: hev ? hev.events.map((e) => ({ ...e, duration: +(e.t_end - e.t_start).toFixed(3), pan_deg: e.excursion_pan_deg,
+        tilt_deg: e.excursion_tilt_deg, events: true }))
+        : enc?.head_moves ? enc.head_moves.map((h, i) => ({ ...h, n: i + 1 })) : null, pending: pend || [],
+      // the demonstration as encoded (after any head / tail trim): spans wholly outside it are hidden (user, 12-07),
+      // not deleted - they are not part of the demonstration
+      bounds: enc?.events ? [enc.events.motion_start, enc.events.end] : null });
+    renderIntent();
+  }
+  function renderIntent() {
+    const box = $('#intent-box', host), sbox = $('#span-box', host);
+    if (!box || intent.id !== box.dataset.id) return;
+    const T0 = playback.active && playback.ep?.id === intent.id ? playback.t0 : null;
+    const rel = (abs) => (T0 == null ? null : abs - T0);
+    const lvlSel = (attrs, v) => `<select class="lvl ${v ? 'set' : ''}" ${attrs}>${LEVELS.map(([k, l]) => `<option value="${k}" ${k === (v || '') ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
+    const cyc = intent.cycles || [];
+    const n = (k) => cyc.filter((c) => clsOf(c) === k).length;
+    const byPhase = ['Reach', 'Approach', 'Place', 'Retreat'].map((p) => [p, cyc.filter((c) => clsOf(c) === 'cycle' && c.phase === p).length]).filter(([, k]) => k);
+    const noGrasp = /^no single (effective grasp|grasp \/ release pair)/.test(intent.error || '');
+    const locked = st.episodes.find((x) => x.id === intent.id)?.encode_locked;
+
+    // ---- gripper cycles: one list, one row per close-open
+    let html = '';
+    if (!intent.cycles) html = `<p class="hint">${locked ? '编码规则冻结后，这里列出每次夹爪开合；现在可以先在“其他时间段”标注。' : '生成编码重建后，这里列出每次夹爪开合。'}</p>`;
+    else {
+      if (noGrasp) html += '<p class="pm-alert">找不到唯一的“抓起 / 放下”。请在下面选出运送物品的那一次（设为抓起，必要时再设放下），需写理由。</p>';
+      else if (intent.error) html += `<p class="pm-alert">${/Approach -> Place/.test(intent.error)
+        ? '编码未完成：物品没有进入放置区上方。请在“分界与首尾裁剪”中设置到达托盘上方的时刻。' : '编码未完成：' + esc(intent.error)}</p>`;
+      if (intent.error && intent.pending?.length) {
+        const nm = { grasp: '抓起', release: '放下', start: '开始', place: '到达托盘上方', end: '结束' };
+        html += `<p class="pm-sub pend">已保存、等编码完成后生效的决定：${intent.pending.map((x) => Object.entries(x.what || {}).map(([k, v]) =>
+          k[0] === 'c' && /^c\d+$/.test(k) ? `#${k.slice(1)} 判为开合` : `${nm[k] || k} ${['grasp', 'release'].includes(k) ? '#' + (+v) : v === 'auto' ? '恢复自动' : fmt1(+v)}`).join('、')).join('；')}</p>`;
+      }
+      const done = cyc.filter((c) => intent.segs.some((s) => s.cycle === c.n && s.level)).length;
+      html += `<div class="cyc-sum">
+        ${n('grasp') ? `<span>抓起 <b>${n('grasp')}</b></span>` : ''}${n('handover') ? `<span>换手 <b>${n('handover')}</b></span>` : ''}
+        <span title="${byPhase.map(([p, k]) => `${p} ${k}`).join(' · ')}">开合 <b>${n('cycle')}</b></span>
+        ${n('pending') ? `<span class="danger">待确认 <b>${n('pending')}</b></span>` : ''}
+        <span class="cyc-prog">本意已填 ${done} / ${cyc.length}</span></div>`;
+      html += `<section class="pm-card list">${cyc.map((c) => {
+        const seg = intent.segs.find((s) => s.cycle === c.n);
+        const [cl, tone] = clsLabel(c);
+        const closed = c.open != null;
+        const meta = closed ? `闭合 ${c.hold_s} s · 移动 ${Math.round(c.travel_m * 100)} cm` : '录制结束时仍闭合';
+        const why = c.class === 'pending' || c.why === 'set by hand' || c.why === 'chosen by hand' ? whyCn(c.why) : '';
+        const decide = (c.class === 'pending' || noGrasp) && closed;
+        return `<div class="cyc-row ${c.class === 'pending' ? 'pending' : ''}">
+          <div class="cyc-line"><button class="cyc-time" data-seek="${c.close}">${fmt1(c.close)}</button>
+            <span class="cyc-n">#${c.n}</span><i class="tag ${tone}">${cl}</i>${draftTag(seg)}
+            ${closed && c.class ? lvlSel(`data-cyc-level="${c.n}"`, seg?.level) : ''}</div>
+          <div class="cyc-sub"><span class="cyc-meta">${meta}</span>
+            ${closed && c.class ? `<input class="note" data-cyc-note="${c.n}" placeholder="依据：原话 / 段落号" value="${esc(seg?.note || '')}">` : ''}</div>
+          ${why ? `<p class="cyc-why">${why}</p>` : ''}
+          ${decide ? `<div class="pm-actions">${c.class === 'pending' ? `<button class="btn sm" data-cyc-set="${c.n}:cycle">判为开合</button>` : ''}
+            <button class="btn sm" data-cyc-grasp="${c.n}">设为抓起</button><button class="btn sm" data-cyc-release="${c.n}">设为放下</button></div>` : ''}
+        </div>`;
+      }).join('')}</section>`;
+    }
+    // ---- head movements: one row each, like the cycles
+    const heads = intent.heads || [];
+    if (heads.length) {
+      const hsegs = intent.segs.filter((s) => headOf(s, T0) != null);
+      const hdone = heads.filter((h) => hsegs.some((s) => headOf(s, T0) === h.n && s.level)).length;
+      const KIND = { receiver: ['转向接收方', 'accent'], still: ['手臂静止', 'accent'], back_to_work: ['回到操作', ''], other: ['其他', ''] };
+      html += `<div class="cyc-sum"><span>头部事件 <b>${heads.length}</b></span>${heads[0]?.events ? `<span>转向接收方 <b>${heads.filter((h) => h.kind === 'receiver').length}</b></span>` : ''}<span>手臂静止时 <b>${heads.filter((h) => h.arms_still).length}</b></span>
+        <span class="cyc-prog">本意已填 ${hdone} / ${heads.length}</span></div>
+        <section class="pm-card list">${heads.map((h) => {
+          const seg = hsegs.find((s) => headOf(s, T0) === h.n);
+          return `<div class="cyc-row">
+            <div class="cyc-line"><button class="cyc-time" data-seek="${h.t_start}">${fmt1(h.t_start)}</button>
+              <span class="cyc-n">H${h.n}</span>${h.events
+                ? `<i class="tag ${KIND[h.kind][1]}" title="${h.held_at_start ? '示范开始时头部已朝向接收方' : h.kind === 'back_to_work' ? '从平视低头回到操作区，不需标本意' : ''}">${PH[h.phase] || h.phase} · ${h.held_at_start ? '开头即朝向接收方' : KIND[h.kind][0]}${h.kind !== 'still' && h.arms_still ? ' · 手臂静止' : ''}</i>`
+                : `<i class="tag ${h.arms_still ? 'accent' : ''}">头部 · ${PH[h.phase] || h.phase}${h.arms_still ? ' · 手臂静止' : ''}</i>`}
+              ${draftTag(seg)}${T0 != null && (h.kind !== 'back_to_work' || seg) ? lvlSel(`data-head-level="${h.n}"`, seg?.level) : ''}</div>
+            <div class="cyc-sub"><span class="cyc-meta">${h.duration} s · ${h.events ? `转动 水平 ${h.pan_deg}° · 俯仰 ${h.tilt_deg}°` : `水平 ${h.pan_deg > 0 ? '+' : ''}${h.pan_deg}° · 俯仰 ${h.tilt_deg > 0 ? '+' : ''}${h.tilt_deg}°`}</span>
+              ${T0 != null ? `<input class="note" data-head-note="${h.n}" placeholder="依据：原话 / 段落号" value="${esc(seg?.note || '')}">` : ''}</div></div>`;
+        }).join('')}</section>`;
+    } else if (intent.cycles && intent.error) html += '<p class="hint">完成上面的判定、编码成功后，这里会列出头部动作。</p>';
+    box.innerHTML = html;
+
+    // ---- the two other post-hoc cards, parallel to "receiver picks up" (in #span-box under 事后补标)
+    if (!sbox || sbox.dataset.id !== intent.id) return;
+    const inside = (s) => !intent.bounds || T0 == null || (s.t1 > T0 + intent.bounds[0] && s.t0 < T0 + intent.bounds[1]);
+    const free = intent.segs.filter((s) => s.cycle == null && headOf(s, T0) == null && inside(s));
+    const d = intent.draft;
+    const spanRows = free.map((s) => `<div class="cyc-row">
+        <div class="cyc-line"><button class="cyc-time" data-seek="${rel(s.t0) ?? 0}">${rel(s.t0) != null ? `${fmt1(rel(s.t0))} – ${fmt1(rel(s.t1))}` : '时间段'}</button>
+          ${lvlSel(`data-seg-level="${s.sid}"`, s.level)}</div>
+        <div class="cyc-sub"><input class="note" data-seg-note="${s.sid}" placeholder="依据：原话 / 段落号" value="${esc(s.note || '')}">
+          <button class="txt danger" data-seg-del="${s.sid}">删除</button></div></div>`).join('');
+    let side = card({ title: '其他时间段', tag: free.length ? `<i class="tag accent">${free.length} 段</i>` : '<i class="tag">未标注</i>',
+      sub: '不属于某次开合的片段，如抖动、蹭桌面。依次取起点、终点，再添加并选本意。',
+      body: free.length ? `<div class="pm-list">${spanRows}</div>` : '',
+      actions: `<button class="btn sm" data-seg-mark="a">起点 ${d.a != null ? fmt1(d.a) : '取当前帧'}</button>
+        <button class="btn sm" data-seg-mark="b">终点 ${d.b != null ? fmt1(d.b) : '取当前帧'}</button>
+        <button class="btn sm main push" data-seg-add ${d.a != null && d.b != null && T0 != null ? '' : 'disabled'}>添加</button>` });
+    // phase boundary and head / tail trim (analysis-plan section 7: only the head and the tail, each with a reason)
+    if (!locked && T0 != null) {
+      const ed = intent.edits || [];
+      // boundaries currently set by hand (later edits win; "auto" withdraws one) - each can be withdrawn
+      const man = {};
+      ed.forEach((x) => Object.entries(x.what || {}).forEach(([k, v]) => { if (['start', 'place', 'end'].includes(k)) { if (v === 'auto') delete man[k]; else man[k] = v; } }));
+      const BN = { start: '开始', place: '到达托盘上方', end: '结束' };
+      const autoBtns = Object.entries(man).map(([k, v]) => `<button class="txt sm" data-bound-auto="${k}">${BN[k]} ${fmt1(+v)} · 恢复自动</button>`).join('');
+      side += card({ title: '分界与首尾裁剪',
+        tag: ed.length ? `<i class="tag accent" title="${esc(ed.map((x) => `${Object.entries(x.what || {}).map(([k, v]) => `${k}=${v}`).join(', ')}：${x.why}`).join('\n'))}">人工调整 ${ed.length} 次</i>` : '<i class="tag">未调整</i>',
+        sub: `取当前帧 ${cur()}，每次需写理由。只裁首尾，原始录制不变。`,
+        actions: `<button class="btn sm" data-bound="start" title="当前帧之前不编码：标定、熟悉操作或参与者说不算的尝试">设为开始</button>
+          <button class="btn sm" data-bound="place" title="物品到达托盘上方（Approach → Place）">到达托盘上方</button>
+          <button class="btn sm" data-bound="end" title="当前帧之后不编码：动作完成后的多余部分">设为结束</button>
+          ${autoBtns ? `<div class="pm-autos">${autoBtns}</div>` : ''}` });
+    }
+    sbox.innerHTML = side;
+  }
+  async function saveSeg(seg) {
+    try {
+      const r = await post('/api/episode/segment', { id: intent.id, action: 'set', seg });
+      intent.segs = live(r.segments);
+    } catch (err) { alert('保存失败：' + err.message); }
+  }
+  function cycSeg(nStr, patch) {
+    const c = (intent.cycles || []).find((x) => x.n === +nStr);
+    if (!c || !playback.active) return;
+    const old = intent.segs.find((s) => s.cycle === c.n) || {};
+    return saveSeg({ sid: old.sid, t0: playback.t0 + c.close, t1: playback.t0 + c.open, cycle: c.n,
+      level: old.level || '', note: old.note || '', ...patch });
+  }
+  function headSeg(nStr, patch) {
+    const h = (intent.heads || []).find((x) => x.n === +nStr);
+    if (!h || !playback.active) return;
+    const old = intent.segs.find((s) => headOf(s, playback.t0) === h.n) || {};
+    return saveSeg({ sid: old.sid, t0: playback.t0 + h.t_start, t1: playback.t0 + h.t_start + h.duration, head: h.n,
+      level: old.level || '', note: old.note || '', ...patch });
+  }
+  async function intentAction(t) {
+    if (t.dataset.segMark) { intent.draft[t.dataset.segMark] = playback.t; return renderIntent(); }
+    if (t.dataset.segAdd != null) {
+      const { a, b } = intent.draft;
+      await saveSeg({ t0: playback.t0 + Math.min(a, b), t1: playback.t0 + Math.max(a, b), level: '', note: '' });
+      intent.draft = {}; return renderIntent();
+    }
+    if (t.dataset.segDel) {
+      if (!confirm('删除这个时间段的标注？修改记录会保留。')) return;
+      try { const r = await post('/api/episode/segment', { id: intent.id, action: 'delete', seg: { sid: t.dataset.segDel } }); intent.segs = live(r.segments); }
+      catch (err) { alert('删除失败：' + err.message); }
+      return renderIntent();
+    }
+    const decide = async (sets, what) => {
+      const why = prompt(`${what}\n请写理由（会记入 encoding.json）：`);
+      if (!why || !why.trim()) return;
+      try { await post('/api/encode', { id: intent.id, sets, why }); await load(['jobs']); alert('已加入任务，完成后重新打开这条录制查看结果。'); }
+      catch (err) { alert('失败：' + err.message); }
+    };
+    if (t.dataset.cycSet) { const [k, v] = t.dataset.cycSet.split(':'); return decide({ [`c${k}`]: v }, `把第 ${k} 次判为“开合”（不是运送物品的那一次）`); }
+    if (t.dataset.cycGrasp) return decide({ grasp: t.dataset.cycGrasp }, `把第 ${t.dataset.cycGrasp} 次设为“抓起”（物品第一次被夹住并运送）`);
+    if (t.dataset.cycRelease) return decide({ release: t.dataset.cycRelease }, `把第 ${t.dataset.cycRelease} 次的张开设为“放下”（物品最后一次在放置区内松开）`);
+    if (t.dataset.boundAuto) {
+      const k = t.dataset.boundAuto, nm = { start: '开始', place: '到达托盘上方', end: '结束' }[k];
+      return decide({ [k]: 'auto' }, `撤销人工设定的“${nm}”，恢复程序自动识别（${k === 'place' ? '物品进入放置区上方' : k === 'start' ? '开始移动' : '回到休息姿态'}）`);
+    }
+    if (t.dataset.bound && playback.active) {
+      const k = t.dataset.bound, v = Math.max(0, playback.t).toFixed(2);
+      const what = { start: `把 ${fmt1(playback.t)} 设为动作开始，之前的部分不编码（只裁开头：标定、熟悉操作或参与者说不算的尝试）`,
+        place: `把 ${fmt1(playback.t)} 设为“到达托盘上方”（Approach → Place 的分界）`,
+        end: `把 ${fmt1(playback.t)} 设为动作结束，之后的部分不编码（只裁结尾：动作完成后的多余部分）` }[k];
+      return decide({ [k]: v }, what);
+    }
+  }
+  host.addEventListener('change', async (ev) => {
+    const t = ev.target;
+    if (t.dataset.cycLevel) { await cycSeg(t.dataset.cycLevel, { level: t.value }); renderIntent(); }
+    else if (t.dataset.cycNote) await cycSeg(t.dataset.cycNote, { note: t.value });
+    else if (t.dataset.headLevel) { await headSeg(t.dataset.headLevel, { level: t.value }); renderIntent(); }
+    else if (t.dataset.headNote) await headSeg(t.dataset.headNote, { note: t.value });
+    else if (t.dataset.segLevel || t.dataset.segNote) {
+      const sid = t.dataset.segLevel || t.dataset.segNote, s = intent.segs.find((x) => x.sid === sid);
+      if (s) { await saveSeg({ ...s, ...(t.dataset.segLevel ? { level: t.value } : { note: t.value }) }); if (t.dataset.segLevel) renderIntent(); }
+    }
+  });
+
   function renderMarks() {
     const pm = $('#post-marks', host), el = $('#ev-list', host);
     if (!pm || !playback.active || playback.ep?.id !== st.page?.id) return;
@@ -140,15 +443,11 @@ export function createDataPanel({ twin, send, host }) {
     pm.innerHTML = POST_KINDS.map((k) => {
       const m = (playback.annots || []).find((a) => a.kind === k.kind);
       const near = playback.events.find((e) => e.kind === k.near);
-      return `<div class="pm-item">
-        <div class="row-title">${k.label}${m ? '<i class="tag accent">已标注</i>' : '<i class="tag">未标注</i>'}</div>
-        <div class="row-meta">${m ? `${fmt1(m.t - t0)} · ${fmtClock(m.t, true)}` : k.hint}</div>
-        <div class="pm-actions">
-          ${near ? `<button class="txt" data-seek="${near.t - t0}">${k.nearLabel}</button>` : ''}
-          ${m ? `<button class="txt" data-seek="${m.t - t0}">跳到标记</button>` : ''}
-          <button class="btn sm main" data-mk-set="${k.kind}">${m ? '改为当前帧' : '标记当前帧'} <span class="mk-cur">${fmt1(playback.t)}</span></button>
+      return card({ title: k.label, tag: m ? '<i class="tag accent">已标注</i>' : '<i class="tag">未标注</i>',
+        sub: m ? `已标在 <button class="cyc-time" data-seek="${m.t - t0}">${fmt1(m.t - t0)}</button> · ${fmtClock(m.t, true)}` : k.hint,
+        actions: `${near ? `<button class="btn sm" data-seek="${near.t - t0}">${k.nearLabel}</button>` : ''}
           ${m ? `<button class="txt danger" data-mk-del="${k.kind}">删除</button>` : ''}
-        </div></div>`;
+          <button class="btn sm main push" data-mk-set="${k.kind}">${m ? '改为当前帧' : '标记当前帧'} ${cur()}</button>` });
     }).join('');
     el.innerHTML = marks.length ? marks.map((e) => `<button class="evrow" data-seek="${e.t - t0}"><b>${fmt1(e.t - t0)}</b>
         <span>${esc(e.label || e.kind)}</span><i class="tag ${e.source === 'post' ? 'accent' : ''}">${SRC[e.source] || e.source}</i></button>`).join('')
@@ -258,6 +557,8 @@ export function createDataPanel({ twin, send, host }) {
     if (t.dataset.seek != null) { playback.pause(); return playback.seek(+t.dataset.seek); }
     if (t.dataset.mkSet) return annotate('set', t.dataset.mkSet);
     if (t.dataset.mkDel) return annotate('delete', t.dataset.mkDel);
+    if (t.dataset.enc) return encAction(t.dataset.enc);
+    if (t.dataset.segMark || t.dataset.segAdd != null || t.dataset.segDel || t.dataset.cycSet || t.dataset.cycGrasp || t.dataset.cycRelease || t.dataset.bound || t.dataset.boundAuto) return intentAction(t);
     if (t.dataset.flag) return t.classList.toggle('on');
     if (t.dataset.v && t.parentElement.dataset.seg) { t.parentElement.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === t)); return; }
     if (t.dataset.v && t.parentElement.dataset.multi) {
@@ -299,7 +600,8 @@ export function createDataPanel({ twin, send, host }) {
     try {
       if (kind === 'episode') {
         const changes = { participant: val('participant'), scenario: val('scenario'), style: val('style'),
-          version: parseInt(val('version'), 10) || undefined, reason: f.elements.reason.value, note: f.elements.note.value };
+          version: parseInt(val('version'), 10) || undefined, reason: f.elements.reason.value, note: f.elements.note.value,
+          repeat_of: f.elements.repeat_of ? (parseInt(val('repeat_of'), 10) || undefined) : undefined };
         f.querySelectorAll('[data-flag]').forEach((b) => { changes[b.dataset.flag] = b.classList.contains('on'); });
         const r = await post('/api/episode/update', { id: st.page.id, changes });
         await load(['episodes']);

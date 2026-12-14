@@ -34,7 +34,7 @@ import argparse, csv, json, logging, math, os, sys, threading, time
 sys_args = sys.argv[1:]
 sys.argv = sys.argv[:1]
 import head_follow as hf
-from safe_limits import to_lerobot_deg
+from safe_limits import to_lerobot_deg, arm_limits_by_side
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ARM_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
@@ -86,6 +86,11 @@ _O1 = math.atan2(0.028, 0.11257)
 _O2 = math.atan2(0.0052, 0.1349) + _O1
 
 
+def smooth01(u):
+    u = max(0.0, min(1.0, u))
+    return u * u * (3 - 2 * u)
+
+
 def fk_consistent(lift_deg, elbow_deg, l1=0.1159, l2=0.1350):
     t1 = math.radians(90 - lift_deg) - _O1
     t2 = math.radians(elbow_deg + 90) - _O2
@@ -100,6 +105,46 @@ def abs_pitch_roll(q):
     pitch = math.degrees(math.asin(max(-1.0, min(1.0, -f[1]))))
     roll = math.degrees(math.atan2(r[1], u[1]))
     return pitch, roll
+
+
+def pitch_roll_arm(q, pan_deg):
+    """2026-11-26: like abs_pitch_roll, but the roll is measured about the gripper's forward axis from the
+    arm's vertical plane (azimuth pan_deg, + = right) instead of from gravity. abs_pitch_roll's roll is undefined
+    when the gripper points straight down (both of its terms go to zero): in log 144610 a top-down grasp made the
+    wrist_roll target jump 11 -> -20 -> -63 deg in two ticks and run to -160. Equal to abs_pitch_roll's roll for
+    a level gripper; degenerate only when the gripper points sideways along the plane's normal."""
+    f = q_rot(q, (0, 0, 1)); r = q_rot(q, (1, 0, 0))
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, -f[1]))))
+    p = math.radians(pan_deg)
+    n = (math.cos(p), 0.0, -math.sin(p))                      # horizontal, right of the arm's plane
+    d = sum(n[i] * f[i] for i in range(3))
+    ref = [n[i] - d * f[i] for i in range(3)]                  # n projected onto the plane normal to f
+    cx = (ref[1] * r[2] - ref[2] * r[1], ref[2] * r[0] - ref[0] * r[2], ref[0] * r[1] - ref[1] * r[0])
+    roll = math.degrees(math.atan2(sum(cx[i] * f[i] for i in range(3)), sum(ref[i] * r[i] for i in range(3))))
+    return pitch, roll
+
+
+def pitch_roll_blend(q, pan_deg):
+    """2026-11-26 (second fix): every roll definition is undefined somewhere (no continuous reference on the whole
+    sphere). abs_pitch_roll (from gravity) fails only with the gripper vertical; pitch_roll_arm (from the arm's plane)
+    fails only with the gripper horizontal and pointing along the plane's normal - e.g. the LEFT hand reaching to the
+    middle with the gripper pointing right (log 115212: wrist_roll target at -786 deg/s, arm azimuth still). So:
+    gravity-based below ROLL_BLEND[0] deg of pitch, arm-plane above ROLL_BLEND[1], blended in between, where both
+    are well defined (|pitch| >= 55 keeps the forward axis at least 35 deg off the plane's normal)."""
+    p, rg = abs_pitch_roll(q)
+    w = smooth01((abs(p) - ROLL_BLEND[0]) / (ROLL_BLEND[1] - ROLL_BLEND[0]))
+    if w <= 0.0:
+        return p, rg
+    _, ra = pitch_roll_arm(q, pan_deg)
+    return p, (rg + w * ((ra - rg + 180.0) % 360.0 - 180.0) + 180.0) % 360.0 - 180.0
+
+
+ROLL_BLEND = (55.0, 80.0)  # deg of gripper pitch: gravity-based roll below, arm-plane roll above
+
+
+def unwrap_deg(a, prev):
+    """a moved to within 180 deg of prev (no +-180 jump)"""
+    return a if prev is None else prev + ((a - prev + 180.0) % 360.0 - 180.0)
 
 
 def yaw_q(deg):
@@ -171,6 +216,17 @@ BODY_FILE = os.path.join(HERE, "body_calib.json")
 # Curled with the upper arm back = folded back like the rest pose (-104.8); raised 45 deg = upper arm
 # vertical; raised fully forward = horizontal, clamped by the joint limit (user requests 2026-10-21 v8-v10).
 LIFT_KNOTS = [(-40.0, -98.0), (45.0, 0.0), (90.0, 90.0)]
+# 2026-11-24 v9 (user: objects in the middle could not be reached; the arm did not straighten). Log 233757: the
+# operator's inward azimuth peaked at 37 deg (left) / 49 deg (right), never at the 57.7 deg limit; with the arm
+# straight but the upper arm only ~60 deg forward the robot arm stayed at ~0.73 of its reach.
+PAN_GAIN_IN = 1.4            # inward (towards the body midline) azimuth x this; outward stays 1:1
+EXT_LO, EXT_HI = 0.82, 0.92  # operator reach / arm length: from LO the lift blends towards the lift that reaches
+                             # the target, at HI fully, and the target sits at R_MAX (robot arm straight)
+ENGAGE_S = 2.5               # s: smooth move from where the arm is to the mapped pose after each grip press
+EXT_RATE = 1.25             # 1/s: the blend moves at most this fast (full switch >= 0.8 s), 2026-11-25
+ARM_V_MAX, ARM_A_MAX = 90.0, 700.0  # deg/s, deg/s^2 for the arm joints' followers (2026-11-25, smoother)
+EXT_SWING = (25.0, 45.0)     # ...only with the upper arm raised forward this far (a relaxed straight arm hanging
+                             # at the side must not swing the robot arm straight down)
 SIDE_CN = {"left": ("左臂", "左摇杆"), "right": ("右臂", "右摇杆")}
 
 # Headset prompts (user request 2026-10-21: the terminal is hard to read with the headset on): teleop writes
@@ -232,10 +288,14 @@ class ArmTeleop:
         self.latch = None
         self.target = None          # pose-degree joint targets (dict)
         self.gripper = None         # percent
-        # wrist joints slower (2026-10-21: "wrist too fast / too sensitive")
-        self.followers = {j: hf.SpringFollower(w=20.0, a_max=1500.0, jerk=40000.0,
-                                               v_max=120.0 if j.startswith("wrist") else 180.0)
-                          for j in ARM_JOINTS + ["gripper"]}
+        # wrist joints slower (2026-10-21: "wrist too fast / too sensitive").
+        # 2026-11-25 (user: occasional sudden large arm motions felt risky): arm joints capped at ARM_V_MAX deg/s and
+        # ARM_A_MAX deg/s^2 (was 180 / 120 and 1500); log 002214 showed lift / elbow at the 180 deg/s cap when the
+        # target jumped. The gripper keeps the fast settings.
+        self.followers = {j: hf.SpringFollower(w=20.0, a_max=ARM_A_MAX, jerk=15000.0, v_max=ARM_V_MAX)
+                          for j in ARM_JOINTS}
+        self.followers["gripper"] = hf.SpringFollower(w=20.0, a_max=1500.0, jerk=40000.0, v_max=180.0)
+        self.u_ext = 0.0            # v9 straight-arm blend, rate-limited (EXT_RATE)
         # controller smoothing (2026-10-20: raw hand jitter went straight to the joints): One Euro on the
         # position (metres; beta per m/s) and on the gripper pitch/roll (degrees)
         self.fpos = [hf.OneEuro(1.5, 4.0) for _ in range(3)]
@@ -283,7 +343,10 @@ class ArmTeleop:
         x, y, z = q_rot(yaw_q(-self.torso_heading), tuple(self.smooth_pos[i] - n[i] for i in range(3)))
         x, y, z = x - b["shoulder"][0], y - b["shoulder"][1], z - b["shoulder"][2]
         lu = UPPER_FRAC * b["arm"]; lf = b["arm"] - lu
-        if z > 0.05 and math.hypot(x, z) > 0.06:  # hand in front: azimuth defined (else keep the last one)
+        # hand in front, or well out to the side (2026-11-24: reaching a tray straight to the left stalled at ~85 deg
+        # because z ~ 0 there): azimuth defined; directly behind the shoulder keep the last one (no +-180 flip).
+        # The per-arm shoulder_pan limit (outward 101.7 deg) clamps what this gives.
+        if math.hypot(x, z) > 0.06 and (z > 0.05 or (z > -0.10 and abs(x) > 0.15)):
             self.h_pan = math.degrees(math.atan2(x, z))
         pa = math.radians(self.h_pan)
         rho = z * math.cos(pa) + x * math.sin(pa)
@@ -362,7 +425,8 @@ class ArmTeleop:
                 flt.reset()
             heading = self.torso_heading if joint else (heading_deg(head_q) if head_q else 0.0)
             self.smooth_pos = list(ctrl["pos"])
-            self.smooth_ang = abs_pitch_roll(gripper_q(ctrl["rot"], heading, self.neutral))
+            self.smooth_ang = pitch_roll_blend(gripper_q(ctrl["rot"], heading, self.neutral),
+                                               self.h_pan if joint else self.target["shoulder_pan"])
             pan0 = math.radians(self.target["shoulder_pan"])
             self.latch = dict(heading=heading)
             self.cmd = [x0 * math.cos(pan0), x0 * math.sin(pan0), y0]
@@ -378,7 +442,10 @@ class ArmTeleop:
         if new_sample:
             prev = self.smooth_pos
             self.smooth_pos = [self.fpos[i](ctrl["pos"][i], sdt) for i in range(3)]
-            p, r = abs_pitch_roll(gripper_q(ctrl["rot"], L["heading"], self.neutral))
+            # roll: gravity-based when level, arm-plane when vertical (pitch_roll_blend, 2026-11-26), continuous
+            p, r = pitch_roll_blend(gripper_q(ctrl["rot"], L["heading"], self.neutral),
+                                    self.h_pan if joint else self.target["shoulder_pan"])
+            r = unwrap_deg(r, self.smooth_ang[1])
             self.smooth_ang = (self.fang[0](p, sdt), self.fang[1](r, sdt))
             if not joint:
                 # clutch: straight-line Cartesian translation of the end effector (user request 2026-10-20) in
@@ -408,11 +475,20 @@ class ArmTeleop:
                 # v8 (user, same day): the upper arm follows the operator's - curled = folded BACK like the rest
                 # pose, raising the upper arm turns it forward - so shoulder_lift comes from the swing through
                 # LIFT_KNOTS (lift_blend 0 by default; > 0 mixes in the lift that reaches the target).
-                k = R_MAX / self.body["arm"]
+                # v9: an operator arm near straight and raised forward blends the lift towards the IK lift,
+                # so the robot arm straightens and points where the hand points (EXT_*)
+                k = R_MAX / (EXT_HI * self.body["arm"])
                 tx, ty = max(0.03, rho * k), up * k
                 lift_j = interp(swing, LIFT_KNOTS)
-                lift_ik = self.kin.inverse_kinematics(tx, ty)[0] if self.lift_blend > 0 else lift_j
-                lift = max(lo, min(hi, (1 - self.lift_blend) * lift_j + self.lift_blend * lift_ik))
+                ext = math.hypot(rho, up) / self.body["arm"]
+                u = smooth01((ext - EXT_LO) / (EXT_HI - EXT_LO)) * smooth01((swing - EXT_SWING[0]) / (EXT_SWING[1] - EXT_SWING[0]))
+                # 2026-11-25: crossing EXT_LO..EXT_HI took ~0.3 s and swung lift 50-65 deg / elbow 80-100 deg at
+                # once (log 002214, 10.4 s / 23.5 s / 33.5 s); the switch between the two lifts now takes >= 1/EXT_RATE s
+                du = EXT_RATE * (sdt if new_sample else 0.0)
+                self.u_ext += max(-du, min(du, u - self.u_ext))
+                lb = max(self.lift_blend, self.u_ext)
+                lift_ik = self.kin.inverse_kinematics(tx, ty)[0] if lb > 0 else lift_j
+                lift = max(lo, min(hi, (1 - lb) * lift_j + lb * lift_ik))
                 t1 = math.radians(90.0 - lift) - _O1
                 ex, ey = 0.1159 * math.cos(t1), 0.1159 * math.sin(t1)  # robot elbow (fk_consistent l1)
                 t2 = t1 - math.atan2(ty - ey, tx - ex)
@@ -427,11 +503,16 @@ class ArmTeleop:
                 lift = max(lo, min(hi, self.lift_gain * swing))
                 elbow = forearm_down - lift if self.elbow_map == "direction" else flex - 90.0
                 wrist = g_pitch - forearm_down
-            t = dict(shoulder_pan=pan, shoulder_lift=lift, elbow_flex=elbow, wrist_flex=wrist, wrist_roll=g_roll)
+            inward = pan > 0 if self.side == "left" else pan < 0  # + = right for both arms
+            t = dict(shoulder_pan=pan * PAN_GAIN_IN if inward else pan, shoulder_lift=lift, elbow_flex=elbow,
+                     wrist_flex=wrist, wrist_roll=g_roll)
             start, el = self.blend
             el += sdt if new_sample else 0.0
             self.blend = (start, el)
-            a = min(1.0, el / 0.8); a = a * a * (3 - 2 * a)  # ease in after the press: no jump
+            # ease in after the press. 2026-11-26: 0.8 -> ENGAGE_S - right after the calibration the operator's arm is
+            # still straight forward (robot target lift ~77 / elbow ~-74 deg from the L-shaped ready pose), and 0.8 s
+            # looked like a jump (user: the arm 'teleports down' at the first trigger press)
+            a = min(1.0, el / ENGAGE_S); a = a * a * (3 - 2 * a)
             for j, v in t.items():
                 lo, hi = self.limits[j]
                 v = max(lo, min(hi, v))
@@ -466,11 +547,53 @@ class ArmTeleop:
         self.cmd = new_cmd
         return True
 
+    # Contact guard (2026-11-26, user: the arm pushed into the table and moved the base; log 142651: elbow 37 deg
+    # behind its goal for 1.2 s). A joint whose smoothed goal stays more than CONTACT_ERR deg ahead of the measured
+    # position for CONTACT_T s is taken as blocked: its target may no longer go further in that direction than where
+    # the joint actually is (the follower brings the goal back there at its normal rate, so the push is released
+    # smoothly); in the other direction it follows as usual, and once the operator's target has come back past the
+    # hold point by CONTACT_RELEASE deg the guard is lifted - no jump either way. Development logs 005/006 (slow
+    # followers): above 15 deg only the table contact; gravity alone keeps shoulder_lift up to ~11 deg behind.
+    CONTACT_ERR, CONTACT_T, CONTACT_RELEASE, CONTACT_ERR_NOW = 15.0, 0.3, 2.0, 25.0
+
+    def contact_guard(self, present_lr, dt):
+        """call before goals() with the measured positions ('<motor>' keys, LeRobot units); returns the joints
+        whose guard was just set"""
+        if not hasattr(self, "contact"):
+            self.contact, self.contact_t = {}, {j: 0.0 for j in ARM_JOINTS}
+        new = []
+        for j in ARM_JOINTS:
+            v = present_lr.get(self.motor(j))
+            if v is None or self.target is None:
+                continue
+            actual = self.lr_to_pose(j, v)
+            c = self.contact.get(j)
+            if c:
+                beyond = (self.target[j] - c["hold"]) * c["dir"]  # > 0: the operator still pushes into it
+                if beyond < -self.CONTACT_RELEASE:
+                    del self.contact[j]
+                continue
+            err = self.followers[j].pos - actual
+            self.contact_t[j] = self.contact_t[j] + dt if abs(err) > self.CONTACT_ERR else 0.0
+            # or at once past CONTACT_ERR_NOW: a joint blocked during a fast turn (90 deg/s) reached the 40 deg stop
+            # before 15 deg had lasted 0.3 s (log 144610, wrist_roll)
+            if self.contact_t[j] >= self.CONTACT_T or abs(err) > self.CONTACT_ERR_NOW:
+                self.contact[j] = dict(dir=1.0 if err > 0 else -1.0, hold=actual)
+                self.contact_t[j] = 0.0
+                new.append(j)
+        return new
+
+    def guarded_target(self, j):
+        c = getattr(self, "contact", {}).get(j)
+        if not c:
+            return self.target[j]
+        return min(self.target[j], c["hold"]) if c["dir"] > 0 else max(self.target[j], c["hold"])
+
     def goals(self, dt):
         """smoothed LeRobot-unit goals for this arm."""
         out = {}
         for j in ARM_JOINTS:
-            out[f"{self.motor(j)}.pos"] = self.pose_to_lr(j, self.followers[j].step(self.target[j], 0.0, dt))
+            out[f"{self.motor(j)}.pos"] = self.pose_to_lr(j, self.followers[j].step(self.guarded_target(j), 0.0, dt))
         out[f"{self.motor('gripper')}.pos"] = max(0.0, min(100.0, self.followers["gripper"].step(self.gripper, 0.0, dt)))
         return out
 
@@ -504,13 +627,13 @@ def main():
 
     cal = json.load(open(hf.XLR_CAL))
     lim = json.load(open(os.path.join(HERE, "joint_limits.json")))
-    arm_limits = dict(lim["pose_deg_limits_both_arms"])
+    arm_limits = arm_limits_by_side(lim)  # per side (2026-11-24)
     head_limits = lim["lerobot_deg_limits"]
     robot = XLerobot(XLerobotConfig(id=os.environ["XLR_ID"], port1=os.environ["XLR_PORT1"],
                                     port2=os.environ["XLR_PORT2"], use_degrees=True, max_relative_target=None))
     sides = {"left": ["left"], "right": ["right"], "both": ["left", "right"], "none": []}[args.arms]
     kin = SO101Kinematics()
-    arms = {s: ArmTeleop(s, kin, cal, arm_limits, args.scale, args.grip_open, args.pos_mode, args.elbow_map,
+    arms = {s: ArmTeleop(s, kin, cal, arm_limits[s], args.scale, args.grip_open, args.pos_mode, args.elbow_map,
                            args.lift_gain, args.lift_blend) for s in sides}
 
     pose, stop = hf.LatestPose(), threading.Event()

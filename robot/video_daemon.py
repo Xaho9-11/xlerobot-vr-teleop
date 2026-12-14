@@ -36,6 +36,64 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+class StreamStats:
+    """2026-11-30 (user: the picture stutters and lags while the head turns; capture stays at 30 fps, so the cause
+    is after the camera): per-interval numbers of the streaming path - frames composed, compose and H.264 encode
+    times, encoded bytes, keyframes, encoder re-creations (aiortc rebuilds libx264 whenever the receiver's bitrate
+    estimate moves by > 10 %, which costs a keyframe), and the target bitrate. Logged every 2 s per session together
+    with the receiver's RTCP report (round trip, loss)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self):
+        self.frames, self.compose_ms, self.enc_ms, self.bytes = 0, [], [], 0
+        self.keyframes = self.recreated = self.keyreq = 0
+        self.head_age_ms = []
+
+    def snap(self):
+        with self.lock:
+            s = dict(frames=self.frames, compose_ms=self.compose_ms, enc_ms=self.enc_ms, bytes=self.bytes,
+                     keyframes=self.keyframes, recreated=self.recreated, keyreq=self.keyreq, head_age_ms=self.head_age_ms)
+            self.reset()
+        return s
+
+
+STATS = StreamStats()
+_orig_encode_frame = h264.H264Encoder._encode_frame
+
+
+# per-stream bitrate caps (2026-12-07: three streams at up to 5 Mbps each reached ~15 Mbps with packet loss on the
+# Wi-Fi): head view up to 4 Mbps, each wrist view up to 1.2 Mbps
+HEAD_MAX_BPS, WRIST_MAX_BPS = 4_000_000, 1_200_000
+
+
+def _measured_encode_frame(self, frame, force_keyframe):
+    cap = HEAD_MAX_BPS if frame.width >= 1000 else WRIST_MAX_BPS
+    if self.target_bitrate > cap:
+        self.target_bitrate = cap
+    # aiortc rebuilds libx264 (and sends a keyframe) whenever the target moves > 10 % from the running bitrate;
+    # small REMB swings did that every few seconds: ignore changes under 40 %
+    if self.codec is not None and self.codec.bit_rate and             abs(self.target_bitrate - self.codec.bit_rate) / self.codec.bit_rate < 0.4:
+        self.target_bitrate = self.codec.bit_rate
+    before = self.codec
+    t0 = time.perf_counter()
+    out = list(_orig_encode_frame(self, frame, force_keyframe))
+    ms = (time.perf_counter() - t0) * 1000
+    with STATS.lock:
+        STATS.enc_ms.append(ms)
+        STATS.bytes += sum(len(x) for x in out)
+        STATS.keyreq += bool(force_keyframe)
+        STATS.recreated += self.codec is not before
+        # IDR NAL (type 5) in the Annex-B output = a keyframe
+        STATS.keyframes += any(len(x) > 0 and (x[0] & 0x1F) == 5 for x in out)
+    yield from out
+
+
+h264.H264Encoder._encode_frame = _measured_encode_frame
+
+
 class LatestFrameCamera:
     """OpenCV capture thread that keeps only the newest frame (no queue, so no added latency).
     Self-healing (2026-11-13: during teleop the left wrist camera dropped off USB and came back, and the head camera
@@ -68,6 +126,14 @@ class LatestFrameCamera:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         cap.set(cv2.CAP_PROP_FPS, self.fps)
+        try:  # 2026-11-25: auto exposure at a fixed frame rate, whatever an earlier program left in the camera
+            import v4l2ctl
+            res = v4l2ctl.set_controls(self.device, v4l2ctl.CAMERA_DEFAULTS)
+            bad = {k: v for k, v in res.items() if v not in ("ok", "not supported")}
+            if bad:
+                log(f"camera {self.name}: controls not set {bad}")
+        except Exception as e:  # never let this stop the camera
+            log(f"camera {self.name}: controls skipped ({e})")
         return cap
 
     def _loop(self):
@@ -143,7 +209,9 @@ class CamWriter:
                 stream = container.add_stream("libx264", rate=self.fps)
                 stream.width, stream.height, stream.pix_fmt = w, h, "yuv420p"
                 stream.codec_context.time_base = Fraction(1, 1000)
-                stream.options = {"preset": "veryfast", "crf": "21"}
+                # 2026-11-27: a keyframe every second (was x264's default 250 = 8.3 s): dragging the playback bar
+                # decoded up to 8 s of four videos per seek and felt laggy; files grow by roughly 10-20 %
+                stream.options = {"preset": "veryfast", "crf": "21", "g": str(int(self.fps)), "keyint_min": str(int(self.fps))}
                 self.t0 = t
             # pts in ms must rise strictly: two frames read within the same millisecond (2026-11-13, scene camera
             # after a reboot) made the muxer fail with EINVAL and killed this thread, which hung rec_stop. The csv
@@ -256,11 +324,87 @@ class CompositeTrack:
             async def recv(self):
                 pts, time_base = await self.next_timestamp()
                 import av
-                frame = av.VideoFrame.from_ndarray(outer.compose(), format="bgr24")
+                t0 = time.perf_counter()
+                img = outer.compose()
+                with STATS.lock:  # 2026-11-30 stream diagnostics
+                    STATS.frames += 1
+                    STATS.compose_ms.append((time.perf_counter() - t0) * 1000)
+                    if outer.head.frame is not None:
+                        STATS.head_age_ms.append((t0 - outer.head.stamp) * 1000)
+                frame = av.VideoFrame.from_ndarray(img, format="bgr24")
                 frame.pts, frame.time_base = pts, time_base
                 return frame
 
         self.track = _Track()
+
+        # 2026-12-07 (Demo Day immersive view): the three cameras as separate tracks for the new app, which lays
+        # them out itself (head with the HUD drawn in; wrists 640x480 at 15 fps). New tracks per session
+        # (new_split), not through MediaRelay: after a reconnect the relay kept the old reader running, which read
+        # the head track twice (60 calls/s) for the rest of the day (2026-12-07 evening).
+        class _FnTrack(VideoStreamTrack):
+            def __init__(self, fn, fps, count=False):
+                super().__init__()
+                self.fn, self.fps, self.count, self.t0, self.n = fn, fps, count, None, 0
+
+            async def recv(self):
+                from fractions import Fraction
+                import av
+                if self.t0 is None:
+                    self.t0 = time.time()
+                else:
+                    self.n += 1
+                wait = self.t0 + self.n / self.fps - time.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                t0 = time.perf_counter()
+                img = self.fn()
+                if self.count:
+                    with STATS.lock:
+                        STATS.frames += 1
+                        STATS.compose_ms.append((time.perf_counter() - t0) * 1000)
+                        if outer.head.frame is not None:
+                            STATS.head_age_ms.append((t0 - outer.head.stamp) * 1000)
+                frame = av.VideoFrame.from_ndarray(img, format="bgr24")
+                frame.pts, frame.time_base = int(self.n * 90000 / self.fps), Fraction(1, 90000)
+                return frame
+
+        self._FnTrack = _FnTrack
+
+    def new_split(self):
+        F = self._FnTrack
+        return dict(head=F(self.compose_head, self.fps, count=True), left=F(lambda: self.wrist_frame(0), 15),
+                    right=F(lambda: self.wrist_frame(1), 15))
+
+    def compose_head(self):
+        """head camera with the HUD, no insets (split mode)"""
+        base = self.head.frame
+        img = self.np.zeros((self.h, self.w, 3), self.np.uint8) if base is None else base.copy()
+        if img.shape[1] != self.w or img.shape[0] != self.h:
+            img = self.cv2.resize(img, (self.w, self.h))
+        if self.hud:
+            self.hud.draw(img)
+        return img
+
+    def wrist_frame(self, k):
+        cam = self.wrists[k]
+        fr = None if cam is None else cam.frame
+        if fr is None or time.perf_counter() - cam.stamp > 0.5:
+            return self.np.full((480, 640, 3), 60, self.np.uint8)
+        if fr.shape[0] != 480 or fr.shape[1] != 640:
+            fr = self.cv2.resize(fr, (640, 480), interpolation=self.cv2.INTER_AREA)
+        return fr
+
+    def teleop_mode(self):
+        """'teleop' while the robot core teleoperates, else its mode ('idle', ...) or 'unknown' (no HUD state).
+        Uses the core's "mode" field (added 2026-12-07); older cores: inferred from the arm status lines."""
+        st = self.hud.read() if self.hud else None
+        if not st:
+            return "unknown"
+        if st.get("mode"):
+            return st["mode"]
+        status = st.get("status") or []
+        arm_lines = any(" · " in (s.get("text") or "") for s in status if isinstance(s, dict))
+        return "teleop" if arm_lines else "idle"
 
     def compose(self):
         cv2, np = self.cv2, self.np
@@ -332,7 +476,7 @@ class Daemon:
     async def send(self, ws, msg):
         await ws.send(json.dumps(msg))
 
-    async def start_session(self, ws):
+    async def start_session(self, ws, split=False):
         sid = str(uuid.uuid4())
         await self.send(ws, {"type": "sessionStarted", "peerId": PRODUCER_ID, "sessionId": sid})
         pc = RTCPeerConnection()
@@ -344,15 +488,81 @@ class Daemon:
             if pc.connectionState in ("failed", "closed"):
                 await self.end_session(sid)
 
-        transceiver = pc.addTransceiver(self.video_track(), direction="sendonly")
         caps = RTCRtpSender.getCapabilities("video").codecs
         prefer = [c for c in caps if c.mimeType.lower() == "video/h264"] + \
                  [c for c in caps if c.mimeType.lower() not in ("video/h264",)]
-        transceiver.setCodecPreferences(prefer)
+        split = split and self.args.pip
+        if split:  # 2026-12-07: head, left wrist, right wrist = mid 0, 1, 2; data channel "fmp" for the mode
+            comp = self.ensure_composite()
+            tracks = comp.new_split()
+            for name in ("head", "left", "right"):
+                tr = pc.addTransceiver(tracks[name], direction="sendonly")
+                tr.setCodecPreferences(prefer)
+            dc = pc.createDataChannel("fmp")
+            asyncio.ensure_future(self.mode_loop(sid, dc, comp))
+        else:
+            transceiver = pc.addTransceiver(self.video_track(), direction="sendonly")
+            transceiver.setCodecPreferences(prefer)
         await pc.setLocalDescription(await pc.createOffer())  # aiortc gathers all ICE candidates here
         await self.send(ws, {"type": "peer", "sessionId": sid,
                              "sdp": {"type": "offer", "sdp": pc.localDescription.sdp}})
-        log(f"session {sid[:8]}: offer sent")
+        log(f"session {sid[:8]}: offer sent{' (split: head, left, right + mode channel)' if split else ''}")
+        asyncio.ensure_future(self.stats_loop(sid, pc))
+
+    async def mode_loop(self, sid, dc, comp):
+        """tell the app whether the robot is teleoperating (it switches to the immersive view); on change and
+        every 2 s, so a reconnecting app gets it at once"""
+        last, last_t = None, 0.0
+        while sid in self.sessions:
+            await asyncio.sleep(0.2)
+            if dc.readyState != "open":
+                continue
+            mode, now = comp.teleop_mode(), time.monotonic()
+            if mode != last or now - last_t > 2.0:
+                try:
+                    dc.send(json.dumps({"type": "fmp_mode", "mode": mode}))
+                except Exception as e:  # noqa: BLE001 - closing channel
+                    log(f"session {sid[:8]}: mode send failed ({e})")
+                    continue
+                if mode != last:
+                    log(f"session {sid[:8]}: mode -> {mode}")
+                last, last_t = mode, now
+
+    async def stats_loop(self, sid, pc, every=2.0):
+        """2026-11-30 stream diagnostics: one line per interval while the session is connected"""
+        last_sent, last_lost, last_cpu, last_t = None, None, sum(os.times()[:2]), time.perf_counter()
+        STATS.snap()
+        while sid in self.sessions:
+            await asyncio.sleep(every)
+            if pc.connectionState != "connected":
+                continue
+            s = STATS.snap()
+            now, cpu = time.perf_counter(), sum(os.times()[:2])
+            dt = now - last_t
+            rtt = lost = sent = tgt = None
+            try:
+                for st in (await pc.getStats()).values():
+                    if st.type == "remote-inbound-rtp":
+                        rtt, lost = st.roundTripTime, st.packetsLost
+                    elif st.type == "outbound-rtp":
+                        sent = st.packetsSent
+                for tr in pc.getTransceivers():
+                    enc = getattr(tr.sender, "_RTCRtpSender__encoder", None)
+                    if enc is not None and hasattr(enc, "target_bitrate"):
+                        tgt = enc.target_bitrate
+            except Exception as e:  # noqa: BLE001 - diagnostics only
+                log(f"stats {sid[:8]}: {e}")
+            loss = (None if sent is None or lost is None or last_sent is None or sent == last_sent
+                    else 100.0 * (lost - last_lost) / (sent - last_sent))
+            mx = lambda v: max(v) if v else 0.0
+            av_ = lambda v: sum(v) / len(v) if v else 0.0
+            log(f"stats {sid[:8]}: out {s['frames'] / dt:4.1f} fps | compose {av_(s['compose_ms']):4.1f}/"
+                f"{mx(s['compose_ms']):4.1f} ms | encode {av_(s['enc_ms']):4.1f}/{mx(s['enc_ms']):5.1f} ms | "
+                f"{s['bytes'] * 8 / dt / 1e6:4.2f} Mbps (target {tgt / 1e6 if tgt else 0:.2f}) | key {s['keyframes']} "
+                f"(asked {s['keyreq']}) | encoder rebuilt {s['recreated']} | head frame age {av_(s['head_age_ms']):3.0f}/"
+                f"{mx(s['head_age_ms']):3.0f} ms | rtt {rtt * 1000 if rtt is not None else float('nan'):4.0f} ms | "
+                f"loss {loss if loss is not None else float('nan'):4.1f} % | cpu {(cpu - last_cpu) / dt * 100:3.0f} %")
+            last_sent, last_lost, last_cpu, last_t = sent, lost, cpu, now
 
     async def end_session(self, sid):
         entry = self.sessions.pop(sid, None)
@@ -403,7 +613,7 @@ class Daemon:
                                          "producers": [{"id": PRODUCER_ID, "meta": PRODUCER_META}]})
                 elif t == "startSession":
                     if msg.get("peerId") == PRODUCER_ID:
-                        await self.start_session(ws)
+                        await self.start_session(ws, split=bool(msg.get("fmp_split")))
                 elif t == "peer":
                     await self.on_peer(msg)
                 elif t == "endSession":

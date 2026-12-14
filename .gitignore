@@ -12,3 +12,21 @@ robot/console/web/vendor/urdf-loader/
 *.safetensors
 __pycache__/
 *.pyc
+# Local sessions, annotations and derived study files
+fmp_data/
+sessions/
+recordings/
+fmp_logs/
+datasets/
+encoding/
+annotations.json
+meta.json
+encoding_rules.json
+*.xlsx
+*.docx
+*.wav
+*.m4a
+*.mov
+*.webm
+*.log
+.env

@@ -4,7 +4,7 @@ Each job is a detached shell process (its own session, so restarting the console
 robot core's control loop keeps the CPU. State lives in ~/fmp_logs/jobs/<id>/: cmd, log, pid, exit. The console
 lists jobs by reading these folders, so nothing is lost across restarts.
 """
-import json, os, re, shutil, signal, subprocess, time
+import json, os, re, shlex, shutil, signal, subprocess, time
 
 JOBS = os.path.expanduser("~/fmp_logs/jobs")
 DATASETS = os.path.expanduser("~/fmp_datasets")
@@ -26,6 +26,29 @@ def _start(kind, title, shell_cmd, info):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     open(os.path.join(d, "pid"), "w").write(str(p.pid))
     return jid
+
+
+SET_KEY = re.compile(r"^(c\d{1,3}|grasp|release|start|approach|place|retreat|end)$")
+SET_VAL = re.compile(r"^(cycle|auto|\d{1,4}(\.\d{1,3})?)$")  # auto: withdraw an earlier manual decision
+
+
+def encode(episode, basis=None, sets=None, why=None):
+    """Part B: segment, encode (DMP per phase), reconstruct from the encoding alone and compare (encoding.py).
+    sets: human decisions, e.g. {"c3": "attempt"} or {"grasp": "5"}; each needs a reason (logged in encoding.json)."""
+    d = os.path.realpath(os.path.join(os.path.expanduser("~/fmp_data/sessions"), episode))
+    if not d.startswith(os.path.realpath(os.path.expanduser("~/fmp_data/sessions")) + os.sep) or \
+            not os.path.isfile(os.path.join(d, "robot.csv")):
+        raise ValueError("找不到这条录制")
+    sets = {str(k): str(v) for k, v in (sets or {}).items()}
+    if any(not SET_KEY.match(k) or not SET_VAL.match(v) for k, v in sets.items()):
+        raise ValueError("调整项不合法")
+    if sets and not (why or "").strip():
+        raise ValueError("每次人工调整都要写理由")
+    cmd = f"{PY} {SCRIPTS}/console/encoding.py all '{d}'"  # basis: unused since v2 (rules file)
+    cmd += "".join(f" --set {k}={v}" for k, v in sets.items())
+    if sets:
+        cmd += " --why " + shlex.quote(why.strip()[:300])
+    return _start("encode", f"编码重建 {episode}" + (" · 人工调整" if sets else ""), cmd, dict(episode=episode))
 
 
 def export(name, episodes, arms, cams, include_discarded=False):

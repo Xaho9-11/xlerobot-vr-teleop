@@ -5,6 +5,10 @@ Angles here are "pose degrees": 0 = the pose held when calibrating (raw 2047 aft
 same sign convention as the servo. Per joint we take, on each side, the smaller of the two arms' reach;
 shoulder_pan is additionally made symmetric (smallest of all four half-ranges), because body obstacles
 are mirrored between left and right arms. A MARGIN is kept inside every limit.
+2026-11-24 (user: a tray straight to the left was out of reach): shoulder_pan gets per-arm limits. Inward (towards
+the body) stays the symmetric value above; OUTWARD (left arm to the left = negative, right arm to the right =
+positive; + = right for both arms) uses the smaller of the two arms' outward reach, mirrored, minus MARGIN.
+Both tables are written: "pose_deg_limits_both_arms" (old, kept for reference) and "pose_deg_limits_per_arm".
 LeRobot DEGREES mode measures from the middle of each motor's own calibrated range instead, so
 `to_lerobot_deg` converts per motor.
 
@@ -37,11 +41,22 @@ def build(cal):
         if j in SYMMETRIC:
             neg = pos = min(neg, pos)
         limits[j] = [round(-neg + MARGIN, 1), round(pos - MARGIN, 1)]
+    out_reach = min(-pose_deg(cal["left_arm_shoulder_pan"]["range_min"]),
+                    pose_deg(cal["right_arm_shoulder_pan"]["range_max"])) - MARGIN
+    per_arm = {s: dict(limits) for s in ("left", "right")}
+    per_arm["left"]["shoulder_pan"] = [round(-out_reach, 1), limits["shoulder_pan"][1]]
+    per_arm["right"]["shoulder_pan"] = [limits["shoulder_pan"][0], round(out_reach, 1)]
     head = {}
     for m in ("head_motor_1", "head_motor_2"):
         head[m] = [round(pose_deg(cal[m]["range_min"]) + MARGIN, 1), round(pose_deg(cal[m]["range_max"]) - MARGIN, 1)]
-    return {"pose_deg_limits_both_arms": limits, "pose_deg_limits_head": head,
+    return {"pose_deg_limits_both_arms": limits, "pose_deg_limits_per_arm": per_arm, "pose_deg_limits_head": head,
             "gripper_percent": [0.0, 100.0], "margin_deg": MARGIN, "source": os.path.basename(CAL)}
+
+
+def arm_limits_by_side(table):
+    """{'left': {joint: [lo, hi]}, 'right': {...}} in pose degrees; falls back to the two-arm table."""
+    per = table.get("pose_deg_limits_per_arm")
+    return {s: dict(per[s] if per else table["pose_deg_limits_both_arms"]) for s in ("left", "right")}
 
 
 def to_lerobot_deg(cal, motor, pose_angle):
@@ -54,8 +69,8 @@ def to_lerobot_deg(cal, motor, pose_angle):
 def lerobot_limits(cal, table):
     """Per-motor limits in LeRobot DEGREES units, e.g. {'left_arm_shoulder_pan': [lo, hi], ...}."""
     out = {}
-    for side in ("left", "right"):
-        for j, (lo, hi) in table["pose_deg_limits_both_arms"].items():
+    for side, lims in arm_limits_by_side(table).items():
+        for j, (lo, hi) in lims.items():
             m = f"{side}_arm_{j}"
             out[m] = [round(to_lerobot_deg(cal, m, lo), 2), round(to_lerobot_deg(cal, m, hi), 2)]
     for m, (lo, hi) in table["pose_deg_limits_head"].items():
@@ -78,5 +93,5 @@ if __name__ == "__main__":
     table = build(cal)
     table["lerobot_deg_limits"] = lerobot_limits(cal, table)
     json.dump(table, open(OUT, "w"), indent=2)
-    print(json.dumps({k: table[k] for k in ("pose_deg_limits_both_arms", "pose_deg_limits_head")}, indent=1))
+    print(json.dumps({k: table[k] for k in ("pose_deg_limits_per_arm", "pose_deg_limits_head")}, indent=1))
     print("written", OUT)

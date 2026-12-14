@@ -55,6 +55,10 @@ export class Playback {
     const get = (f) => fetch(base + f, { cache: 'no-store' }).then((r) => (r.ok ? r.text() : ''));
     const [robot, events, annots, ...cams] = await Promise.all([get('robot.csv'), get('events.jsonl'), get('annotations.json'),
       ...ep.cams.map((c) => get(`cam_${c}.csv`))]);
+    // seek-friendly preview copies (make_previews.py, 2026-12-04): keyframe every 0.5 s, same frame timestamps;
+    // the raw file is used when there is none
+    const hasPreview = await Promise.all(ep.cams.map((c) => fetch(base + `preview/cam_${c}.mp4`, { method: 'HEAD', cache: 'no-store' })
+      .then((r) => r.ok).catch(() => false)));
     try { this.annots = annots ? JSON.parse(annots).events || [] : []; } catch (e) { this.annots = []; }
     const { head, rows } = parseCSV(robot);
     if (!rows.length) return false;
@@ -69,7 +73,7 @@ export class Playback {
     this.videos = ep.cams.map((c, k) => {
       const ts = parseCamTimes(cams[k] || '');
       const v = document.createElement('video');
-      v.src = base + `cam_${c}.mp4`; v.muted = true; v.preload = 'auto'; v.playsInline = true;
+      v.src = base + (hasPreview[k] ? `preview/cam_${c}.mp4` : `cam_${c}.mp4`); v.muted = true; v.preload = 'auto'; v.playsInline = true;
       return { name: c, el: v, start: ts[0] ?? this.t0 };
     });
     this.ep = ep; this.active = true; this.t = 0; this.playing = false;
@@ -82,7 +86,7 @@ export class Playback {
   close() {
     this.pause(); this.active = false;
     for (const v of this.videos || []) v.el.src = '';
-    $('#player').hidden = true; document.body.classList.remove('playback', 'pb-big');
+    $('#player').hidden = true; document.body.classList.remove('playback', 'pb-big'); this.bigName = null;
     this.grid?.querySelectorAll('figure').forEach((x) => x.classList.remove('big'));
     this.onClose && this.onClose();
   }
@@ -109,6 +113,20 @@ export class Playback {
     return lo;
   }
 
+  // 2026-11-27 (user: dragging the bar felt laggy): while a video is still seeking, keep only the latest target
+  // and apply it when that seek completes, instead of queueing one seek per mouse move for four videos
+  seekVideo(v, want) {
+    if (v.el.seeking) {
+      if (v.pending == null) v.el.addEventListener('seeked', () => {
+        const w = v.pending; v.pending = null;
+        if (w != null && Math.abs(v.el.currentTime - w) > 0.02) this.seekVideo(v, w);
+      }, { once: true });
+      v.pending = want;
+      return;
+    }
+    v.el.currentTime = want;
+  }
+
   seek(t, fromLoop = false) {
     this.t = Math.max(0, Math.min(this.T, t));
     const i = this.index(this.t);
@@ -116,7 +134,7 @@ export class Playback {
     this.twin.setGoal(Object.fromEntries(Object.entries(this.goal[i]).filter(([, v]) => v != null)));
     for (const v of this.videos) {  // keep videos on the shared clock; only nudge when they drift (or on a seek)
       const want = Math.max(0, this.t0 + this.t - v.start);
-      if (!fromLoop || Math.abs(v.el.currentTime - want) > 0.25) v.el.currentTime = want;
+      if (!fromLoop || Math.abs(v.el.currentTime - want) > 0.25) this.seekVideo(v, want);
       v.el.playbackRate = this.speed;
     }
     $('#pb-fill').style.width = `${(this.t / this.T) * 100}%`;
@@ -141,18 +159,22 @@ export class Playback {
     this.grid.innerHTML = '';
     for (const v of this.videos || []) {
       const f = document.createElement('figure');
-      f.title = '点击放大 / 还原';
+      f.title = '点击放大 / 再次点击还原';
+      // the enlarged camera is kept by name (2026-11-24, user: it shrank back on a seek or by itself - the data
+      // panel re-renders around this grid and rebuilt the figures); only a second click restores it
+      if (this.bigName === v.name) f.classList.add('big');
       f.addEventListener('click', () => {  // enlarge one camera over the scene (judging a grasp needs detail)
-        const big = !f.classList.contains('big');
-        this.grid.querySelectorAll('figure').forEach((x) => x.classList.remove('big'));
-        f.classList.toggle('big', big);
-        document.body.classList.toggle('pb-big', big);
+        this.bigName = this.bigName === v.name ? null : v.name;
+        this.grid.querySelectorAll('figure').forEach((x) => x.classList.toggle('big', x === f && !!this.bigName));
+        document.body.classList.toggle('pb-big', !!this.bigName);
       });
       f.appendChild(v.el);
       const cap = document.createElement('figcaption');
       cap.textContent = { head: '头部相机', left: '左腕相机', right: '右腕相机', scene: '第三人称' }[v.name] || v.name;
       f.appendChild(cap); this.grid.appendChild(f);
     }
+    if (!this.grid.querySelector('figure.big')) this.bigName = null;  // e.g. another episode without that camera
+    document.body.classList.toggle('pb-big', !!this.bigName);
     return this.grid;
   }
 }

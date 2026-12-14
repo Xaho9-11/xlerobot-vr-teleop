@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(HERE))  # ~/fmp_scripts: teleop.py, head_foll
 _args = sys.argv[1:]
 sys.argv = sys.argv[:1]
 import teleop as tp  # noqa: E402  (also imports head_follow as tp.hf)
-from safe_limits import to_lerobot_deg  # noqa: E402
+from safe_limits import to_lerobot_deg, arm_limits_by_side  # noqa: E402
 from recorder import Recorder, DATA  # noqa: E402
 import zone as zn  # noqa: E402  (target-zone events, 2026-11-11)
 
@@ -57,7 +57,7 @@ class Core:
         self.stop = threading.Event()
         self.cal = json.load(open(hf.XLR_CAL))
         lim = json.load(open(os.path.join(os.path.dirname(HERE), "joint_limits.json")))
-        self.arm_limits = dict(lim["pose_deg_limits_both_arms"])
+        self.arm_limits = arm_limits_by_side(lim)  # per side (2026-11-24: wider outward shoulder_pan)
         self.head_limits = lim["lerobot_deg_limits"]
         self.robot = None
         self.torqued = []                       # motors with torque on
@@ -138,6 +138,24 @@ class Core:
             bus.disable_torque([m for m in JOINTS if m in bus.motors], num_retry=2)
         self.event("机器人核心已连接两条总线，全部扭矩关闭")
 
+    # 2026-11-26 (user: grip thin objects such as a face towel, and later other objects, without damaging the
+    # gripper by too much torque). The XLeRobot set-up left the gripper at the servo defaults; these are LeRobot's own
+    # SO-101 gripper values (so_follower: "avoid burnout"): torque capped at 50 %, and when the protection current
+    # is exceeded for the protection time the torque drops to 25 %. The gripper calibration range_min was lowered
+    # by GRIPPER_OVERCLOSE counts (gripper_overclose.py), so 0 % presses the jaws together instead of just touching;
+    # the servo's Min_Position_Limit is kept equal to it (LeRobot compares both when it checks the calibration).
+    GRIPPER_PROTECT = {"Max_Torque_Limit": 500, "Torque_Limit": 500, "Protection_Current": 250, "Overload_Torque": 25}
+
+    def protect_gripper(self, bus, m):
+        for reg, val in self.GRIPPER_PROTECT.items():
+            bus.write(reg, m, val, normalize=False, num_retry=2)
+        lim = int(self.cal[m]["range_min"])
+        if int(bus.read("Min_Position_Limit", m, normalize=False, num_retry=2)) != lim:
+            bus.write("Min_Position_Limit", m, lim, normalize=False, num_retry=2)
+            log(f"{m}: Min_Position_Limit -> {lim}")
+        log(f"{m} protection read back: " + ", ".join(
+            f"{r} {int(bus.read(r, m, normalize=False, num_retry=2))}" for r in list(self.GRIPPER_PROTECT) + ["Min_Position_Limit"]))
+
     def active_motors(self):
         sides = {"left": ["left"], "right": ["right"], "both": ["left", "right"]}[self.arms_sel]
         return list(HEAD) + [f"{s}_arm_{j}" for s in sides for j in ARM_JOINTS + ["gripper"]]
@@ -158,6 +176,8 @@ class Core:
                         bus.write("I_Coefficient", m, 0, num_retry=2)
                         bus.write("D_Coefficient", m, 32, num_retry=2)
                         bus.write("Minimum_Startup_Force", m, 40 if m in HEAD else self.args.arm_msf, num_retry=2)
+                        if m.endswith("gripper"):  # EEPROM is unlocked while torque is off (disable_torque)
+                            self.protect_gripper(bus, m)
                     present = bus.sync_read("Present_Position", ms)
                     bus.sync_write("Goal_Position", present)
                     time.sleep(0.05)
@@ -183,6 +203,8 @@ class Core:
                 bus.disable_torque([m for m in JOINTS if m in bus.motors], num_retry=2)
             except Exception as exc:
                 log("torque release error:", exc)
+        if self.replay:  # e-stop or fault during a replay: end it (and the recording it started)
+            self.finish_replay(None)
         self.torqued, self.goals, self.motion, self.teleop = [], {}, None, None
         self.mode = "idle"
         self.event(why)
@@ -249,11 +271,11 @@ class Core:
         elif cmd == "start" and m == "ready":
             self.enter_teleop()
         elif cmd == "replay" and m == "ready":
-            self.start_replay(str(arg or ""))
+            self.start_replay(arg)
         elif cmd == "replay_stop" and m == "replay":
-            self.replay, self.motion = None, None; self.mode = "ready"; self.event("回放已停止，原地保持")
+            self.finish_replay("回放已停止，原地保持"); self.motion = None
         elif cmd == "stop" and m in ("hold", "ready", "teleop", "replay"):
-            self.replay = None
+            self.finish_replay(None)
             self.end_teleop()
             self.mode = "fold"; self.event("停止，收回折叠位")
             self.start_glide("fold", dict(self.rest), self.after_fold)
@@ -275,7 +297,7 @@ class Core:
         a = self.args
         kin = __import__("xlerobot_model.SO101Robot", fromlist=["SO101Kinematics"]).SO101Kinematics()
         sides = [s for s in SIDES if any(m.startswith(s) for m in self.torqued)]
-        arms = {s: tp.ArmTeleop(s, kin, self.cal, self.arm_limits, 1.0, a.grip_open, "joint", "position",
+        arms = {s: tp.ArmTeleop(s, kin, self.cal, self.arm_limits[s], 1.0, a.grip_open, "joint", "position",
                                 0.6, 0.0) for s in sides}
         present = {f"{k}.pos": v for k, v in self.read_positions().items()}  # ArmTeleop uses '<motor>.pos' keys
         for arm in arms.values():
@@ -350,6 +372,14 @@ class Core:
         head_pose = (ctrls or {}).get("head")
         for sname, arm in T["arms"].items():
             T["eng"][sname] = arm.update((ctrls or {}).get(sname), head_pose, c_new, c_dt)
+            if T["eng"][sname]:
+                for j in arm.contact_guard(present, dt):  # blocked (table, body): hold instead of pushing
+                    tp.hud_event("碰到阻挡，已停住；往回收即可", keep=2.5)
+                    self.event(f"接触保护：{arm.motor(j)} 停在当前位置")
+                    if self.rec.ep:
+                        self.rec.event("contact_hold", arm.motor(j), source="auto")
+        self.pair_guard(T)
+        for sname, arm in T["arms"].items():
             goals.update({k[:-4]: v for k, v in arm.goals(dt).items()})
         self.write_goals(goals)
         bad = [k for k, v in goals.items() if k in present and abs(present[k] - v) > 40]
@@ -370,16 +400,58 @@ class Core:
             self.event(f"跟踪误差超过 40°（{', '.join(bad)}），自动收回")
             self.command("stop")
 
+    # Two-arm guard (research line 2026-11-26: both arms may be used; "stop when the grippers or forearms come too
+    # close", no full collision planning). Each tick the two arms' targets are checked as upper-arm / forearm / hand
+    # segments in the chassis frame (zone.arm_clearance); a new pair of targets that brings the arms closer than
+    # PAIR_MIN is not taken - both keep their last accepted targets - while any update that moves them apart is
+    # taken at once, so there is no jump when the operator separates the hands. Centre lines: the links are 3-4 cm
+    # thick, so contact is at about 4 cm.
+    PAIR_MIN = 0.05
+
+    def pair_guard(self, T):
+        arms = T["arms"]
+        if len(arms) < 2 or not self.kin:
+            return
+        L, R = arms["left"], arms["right"]
+        if L.target is None or R.target is None:
+            return
+        tl = [L.guarded_target(j) for j in ARM_JOINTS]
+        tr = [R.guarded_target(j) for j in ARM_JOINTS]
+        try:
+            c = zn.arm_clearance(self.kin, tl, tr)
+        except Exception as exc:  # never let the check stop teleoperation
+            log("pair guard:", exc); return
+        prev = T.get("pair_prev")
+        if prev and c < self.PAIR_MIN and c < prev[2] - 1e-4:
+            L.target.update(prev[0]); R.target.update(prev[1])
+            if not T.get("pair_hold"):
+                T["pair_hold"] = True
+                tp.hud_event("两只手臂太近，已停住；把手分开即可", keep=2.5)
+                self.event(f"双臂距离保护：{c * 100:.1f} cm，停在当前目标")
+                if self.rec.ep:
+                    self.rec.event("pair_hold", f"{c * 100:.1f} cm", source="auto")
+            return
+        T["pair_prev"] = (dict(L.target), dict(R.target), c)
+        T["pair_hold"] = False
+
     # ------------------------------------------------------------------ replay (2026-11-10)
-    def start_replay(self, rel):
-        """Replay the COMMANDED joints of a recorded episode (robot.csv goals) at the recorded timing - the
-        study's 'original demonstration replay'. Only joints torqued now are driven; every goal is clamped to the
-        joint limits; first a glide to the episode's start pose."""
+    def start_replay(self, arg):
+        """Replay on the robot at the recorded timing (Part C, research decisions 2026-11-23):
+          source "original"       - the COMMANDED joints of the episode (robot.csv goals): the study's original
+                                    demonstration;
+          source "reconstruction" - encoding/reconstruction.csv, built by encoding.py from the encoding alone.
+        arg: the episode path, or {episode, source, record}. With record=True the replay records itself (an episode
+        with replay_of / replay_source in meta.json), so the measured joints during the replay can be compared with
+        the demonstration and the two replays are filmed in the same session and set-up.
+        Only joints torqued now are driven; every goal is clamped to the joint limits; first a glide to the start."""
+        a = arg if isinstance(arg, dict) else dict(episode=str(arg or ""))
+        rel, source, record = str(a.get("episode", "")), a.get("source", "original"), bool(a.get("record"))
         d = os.path.realpath(os.path.join(DATA, rel))
-        if not d.startswith(os.path.realpath(DATA) + os.sep) or not os.path.isfile(os.path.join(d, "robot.csv")):
-            self.event("找不到这条录制"); return
+        fname = "robot.csv" if source == "original" else os.path.join("encoding", "reconstruction.csv")
+        if not d.startswith(os.path.realpath(DATA) + os.sep) or not os.path.isfile(os.path.join(d, fname)):
+            self.event("找不到这条录制" if source == "original" else "这条录制还没有编码重建（先生成编码）"); return
         ts, goals, missing = [], [], set()
-        with open(os.path.join(d, "robot.csv")) as f:
+        with open(os.path.join(d, fname)) as f:
             for r in csv.DictReader(f):
                 g = {}
                 for m in self.torqued:
@@ -390,14 +462,15 @@ class Core:
                 ts.append(float(r["t"])); goals.append(g)
         if len(ts) < 2 or not goals[0]:
             self.event("这条录制没有可回放的关节数据"); return
-        skipped = sorted({k.rsplit(".", 1)[0] for k in open(os.path.join(d, "robot.csv")).readline().strip().split(",")
+        skipped = sorted({k.rsplit(".", 1)[0] for k in open(os.path.join(d, fname)).readline().strip().split(",")
                           if k.endswith(".goal")} - set(self.torqued))
         moved = [m for m in self.torqued if m not in missing]
         if any(m.startswith(("left_arm", "right_arm")) for m in skipped if not m.endswith("gripper")):
             self.event("提示：录制中的部分手臂当前未上扭矩，这部分不回放")
-        self.replay = dict(ts=ts, goals=goals, name=rel, i=0, joints=moved)
+        self.replay = dict(ts=ts, goals=goals, name=rel, i=0, joints=moved, source=source, record=record)
         self.mode = "replay"
-        self.event(f"开始回放：{rel}（{ts[-1] - ts[0]:.0f} 秒），先移到起始姿态")
+        what = "原始指令" if source == "original" else "编码重建"
+        self.event(f"开始回放{what}：{rel}（{ts[-1] - ts[0]:.0f} 秒）{'，并录制' if record else ''}，先移到起始姿态")
         self.start_glide("replay_in", dict(goals[0]), self.begin_replay)
 
     def pose_to_lr_clamped(self, m, v):
@@ -406,13 +479,25 @@ class Core:
         if m in HEAD:
             lo, hi = self.head_limits[m]
             return max(lo, min(hi, to_lerobot_deg(self.cal, m, v)))
-        lo, hi = self.arm_limits[m.split("_arm_")[1]]
+        side, j = m.split("_arm_")
+        lo, hi = self.arm_limits[side][j]
         return to_lerobot_deg(self.cal, m, max(lo, min(hi, v)))
 
     def begin_replay(self):
         if self.replay:
-            self.replay["t0"] = time.perf_counter()
+            R = self.replay
+            if R["record"] and not self.rec.ep:  # starts at the first replayed sample, after the glide in
+                self.rec_command("rec_start", dict(meta=dict(replay_of=R["name"], replay_source=R["source"])))
+            R["t0"] = time.perf_counter()
             self.event("回放中")
+
+    def finish_replay(self, msg):
+        """end of a replay for any reason; stops the recording the replay started itself"""
+        R, self.replay = self.replay, None
+        if R and R.get("record") and self.rec.ep:
+            self.rec_command("rec_stop", None)
+        if msg:
+            self.mode = "ready"; self.event(msg)
 
     def step_replay(self, tick, present):
         R = self.replay
@@ -425,17 +510,19 @@ class Core:
         if bad:
             self.event(f"回放中跟踪误差超过 40°（{', '.join(bad)}），自动收回"); self.command("stop"); return
         if R["i"] >= len(R["ts"]) - 1:
-            self.replay = None; self.mode = "ready"; self.event("回放结束，原地保持")
+            self.finish_replay("回放结束，原地保持")
 
     # ------------------------------------------------------------------ recording
     def rec_command(self, cmd, arg):
         if cmd == "rec_start":
             if self.mode == "nobus" or self.rec.ep:
                 return
+            extra = arg.get("meta", {}) if isinstance(arg, dict) else {}  # e.g. replay_of / replay_source (Part C)
             d = self.rec.start(dict(arms=self.arms_sel, robot_mode=self.mode, hz=self.args.hz,
                                     mapping=dict(pos_mode="joint", elbow_map="position", lift_knots=tp.LIFT_KNOTS,
                                                  grip_open=self.args.grip_open),
-                                    target_zone=dict(self.zone, tcp=zn.TCP) if self.zone and self.kin else None))
+                                    target_zone=dict(self.zone, tcp=zn.TCP) if self.zone and self.kin else None,
+                                    **extra))
             st = self.rec.status()
             self.event(f"开始录制：第 {st['episode']} 条（{self.rec.session['scenario']} v{st['version']}）")
             tp.hud_event(f"开始录制 · 第 {st['episode']} 条", keep=2.0)
@@ -621,7 +708,8 @@ class Core:
         if self.prev_b and not self.b_fired:
             hold = dict(progress=min(1.0, (time.perf_counter() - self.b_down) / HOLD_B),
                         action="结束录制" if self.rec.ep else "开始录制")
-        state = dict(v=2, t=now, center=center, rec=rec, hold=hold, status=status,
+        # mode (2026-12-07): read by video_daemon, which tells the headset app to switch to the immersive view
+        state = dict(v=2, t=now, mode=self.mode, center=center, rec=rec, hold=hold, status=status,
                      toast=dict(text=toast[0], until=toast[1]) if toast else None)
         try:
             with open(tp.HUD_FILE + ".tmp", "w") as fh:
@@ -655,6 +743,8 @@ class Core:
         T = self.teleop or {}
         zs = self.zone_state(joints, time.time())
         zone, tcp = zs if zs else (None, None)
+        if self.rec.ep and self.zone and self.kin:  # both arms' tool points: the recorder tracks the zone per arm
+            tcp = {s: self.kin.tcp_from_joints(s, joints) for s in SIDES}
         if self.rec.ep:  # recording: the same joint view the console shows, every tick
             ready = {m: 0.0 for m in self.torqued if "_arm_" in m and not m.endswith("gripper")}
             self.rec.tick(self.mode, joints, T.get("eng", {}), T.get("head_state"), ready, tcp=tcp)
@@ -702,7 +792,7 @@ class Core:
     def limits_pose(self):
         out = {m: v for m, v in json.load(open(os.path.join(os.path.dirname(HERE), "joint_limits.json")))["pose_deg_limits_head"].items()}
         for s in SIDES:
-            for j, v in self.arm_limits.items():
+            for j, v in self.arm_limits[s].items():
                 out[f"{s}_arm_{j}"] = v
             out[f"{s}_arm_gripper"] = [0.0, 100.0]
         return out

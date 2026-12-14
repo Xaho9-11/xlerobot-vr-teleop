@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>XLeRobot</title>
+<!-- theme before first paint (prefs.js, 2026-12-08): dark = the console's own look, light = end of app.css -->
+<script>document.documentElement.dataset.theme = localStorage.getItem('fmp_theme') === 'light' ? 'light' : 'dark';</script>
 <link rel="stylesheet" href="/web/app.css">
 <script type="importmap">
 { "imports": {
@@ -28,6 +30,11 @@
   </nav>
   <div class="actions">
     <ul class="links" id="links"></ul>
+    <div class="seg mini" id="ui-lang"><button data-v="zh">中</button><button data-v="en">EN</button></div>
+    <button class="icon-btn" id="ui-theme" data-no-tr>
+      <svg class="sun" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><circle cx="8" cy="8" r="3.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1v1.8M8 13.2V15M1 8h1.8M13.2 8H15M3 3l1.3 1.3M11.7 11.7 13 13M3 13l1.3-1.3M11.7 4.3 13 3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+      <svg class="moon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M13.5 9.6A5.8 5.8 0 0 1 6.4 2.5a5.8 5.8 0 1 0 7.1 7.1Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+    </button>
     <button class="quiet" data-cmd="stop">停止并收回</button>
     <button class="estop" data-cmd="estop">急停</button>
   </div>
@@ -99,5 +106,6 @@
 </footer>
 
 <script type="module" src="/web/app.js"></script>
+<script type="module" src="/web/prefs.js"></script>
 </body>
 </html>

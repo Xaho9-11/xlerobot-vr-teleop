@@ -4,6 +4,9 @@ the same way. Adds laptop status and whether the video program runs. --mock: sim
 Usage: server.py [--port 8080] [--mock]"""
 import argparse, asyncio, glob, json, math, os, re, shutil, socket, subprocess, time
 import jobs  # background export / training (jobs.py)
+from demo import Demo  # Demo Day show mode (demoday-console-spec.md section 7, 2026-12-09)
+from recorder import final_version_of
+DEV_PARTICIPANTS = ("P00", "selftest")  # = encoding.DEV_PARTICIPANTS (not imported: encoding needs numpy at import)
 from aiohttp import web, WSMsgType
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -12,8 +15,13 @@ URDF_DIR = os.path.expanduser("~/code/XLeRobot/simulation/xlerobot")
 MJCF_DIR = os.path.expanduser("~/code/XLeRobot/simulation/mujoco")
 DATA = os.path.expanduser("~/fmp_data/sessions")  # recorder.py episodes
 TRASH = os.path.expanduser("~/fmp_data/trash")    # episodes removed in the console (restorable, never auto-deleted)
+SHOW = Demo(DATA, TRASH, jobs.JOBS, os.path.expanduser("~/fmp_data/demo_mode.json"),
+            os.path.expanduser("~/fmp_logs/demo_timing.log"), os.path.expanduser("~/fmp_logs"))
 EDITABLE = {"participant": str, "scenario": str, "style": str, "version": int, "final": bool, "repeat_of_final": bool,
-            "discarded": bool, "reason": str, "note": str}
+            "discarded": bool, "reason": str, "note": str,
+            # research line 2026-11-25: which version the repeat take repeats; the repeat replaces the chosen take
+            # only when that one cannot be used (recording fault / no placement), with a reason
+            "repeat_of": int, "substitutes_final": bool}
 
 
 def episode_path(root, rel):
@@ -35,8 +43,9 @@ def joint_limits():
     except (OSError, ValueError):
         return {}
     out = {m: v for m, v in t.get("pose_deg_limits_head", {}).items()}
+    per = t.get("pose_deg_limits_per_arm") or {}
     for s in ("left", "right"):
-        for j, v in t.get("pose_deg_limits_both_arms", {}).items():
+        for j, v in (per.get(s) or t.get("pose_deg_limits_both_arms", {})).items():
             out[f"{s}_arm_{j}"] = v
         out[f"{s}_arm_gripper"] = [0.0, 100.0]
     return out
@@ -206,6 +215,10 @@ async def main_async(a):
     async def episodes(_):
         """recorded episodes (recorder.py layout), newest first, for the console's data view."""
         out = []
+        try:
+            rules_frozen = bool(json.load(open(os.path.join(os.path.dirname(DATA), "encoding_rules.json"))).get("frozen"))
+        except (OSError, ValueError):
+            rules_frozen = False
         for meta_path in glob.glob(os.path.join(DATA, "*", "*", "meta.json")):
             d = os.path.dirname(meta_path)
             try:
@@ -217,12 +230,26 @@ async def main_async(a):
                             participant=m.get("participant"), scenario=m.get("scenario"), style=m.get("style"),
                             episode=m.get("episode"), version=m.get("version"), final=m.get("final"),
                             repeat_of_final=m.get("repeat_of_final"), discarded=m.get("discarded"),
+                            repeat_of=m.get("repeat_of"), substitutes_final=m.get("substitutes_final"),
                             reason=m.get("reason"), note=m.get("note", ""), t_start=m.get("t_start"),
                             edits=len(m.get("edit_log", [])),
                             duration=(m["t_end"] - m["t_start"]) if m.get("t_end") else None,
                             cams=sorted(f[4:-4] for f in files if f.startswith("cam_") and f.endswith(".mp4")),
-                            mb=round(sum(files.values()) / 1e6, 1), video=m.get("video")))
+                            mb=round(sum(files.values()) / 1e6, 1), video=m.get("video"),
+                            # Part B / C (2026-11-24): encoded yet? and is this itself a robot replay?
+                            encoded=os.path.isfile(os.path.join(d, "encoding", "reconstruction.csv")),
+                            replay_of=m.get("replay_of"), replay_source=m.get("replay_source"),
+                            # research line 11-25: no encoding of formal participants before the rules are frozen
+                            encode_locked=not rules_frozen and m.get("participant") not in DEV_PARTICIPANTS))
+        out = SHOW.filter_episodes(out)  # show mode: only DEMO / P00
         out.sort(key=lambda e: e["t_start"] or 0, reverse=True)
+        finals = {}  # more than one final take for the same session + scenario is flagged in the list
+        for e in out:
+            if e["final"] and not e["discarded"] and not e["replay_of"]:
+                finals.setdefault((e["session"], e["scenario"]), []).append(e)
+        for group in finals.values():
+            for e in group:
+                e["final_conflict"] = len(group) > 1
         return web.json_response(dict(episodes=out, free_gb=round(shutil.disk_usage(DATA if os.path.isdir(DATA) else "/").free / 1e9)))
 
     async def episode_update(request):
@@ -239,11 +266,32 @@ async def main_async(a):
                 if m.get(k) != v:
                     changes[k] = dict(old=m.get(k), new=v)
                     m[k] = v
+        if m.get("repeat_of_final") and not m.get("repeat_of"):
+            v = final_version_of(os.path.dirname(d), m.get("scenario"), d)
+            if v is not None:
+                changes["repeat_of"] = dict(old=None, new=v); m["repeat_of"] = v
+        if m.get("substitutes_final") and not (m.get("repeat_of_final") and (m.get("reason") or "").strip()):
+            return web.json_response(dict(ok=False, error="“代替最终版本”只用于标为“重复”的那一遍，并要在理由里写明选中那遍为何不能用"),
+                                     status=400)
         if changes:
             m.setdefault("edit_log", []).append(dict(t=time.time(), source="console", changes=changes))
             tmp = os.path.join(d, "meta.json.tmp")
             json.dump(m, open(tmp, "w"), ensure_ascii=False, indent=1)
             os.replace(tmp, os.path.join(d, "meta.json"))
+        if changes.get("final", {}).get("new"):  # repeats recorded before the chosen take was marked: link them now
+            sdir = os.path.dirname(d)
+            v = final_version_of(sdir, m.get("scenario"))
+            for p in glob.glob(os.path.join(sdir, "*", "meta.json")):
+                try:
+                    r = json.load(open(p))
+                except (OSError, ValueError):
+                    continue
+                if v is not None and r.get("repeat_of_final") and not r.get("repeat_of") and r.get("scenario") == m.get("scenario"):
+                    r["repeat_of"] = v
+                    r.setdefault("edit_log", []).append(dict(t=time.time(), source="console (final marked)",
+                                                             changes=dict(repeat_of=dict(old=None, new=v))))
+                    json.dump(r, open(p + ".tmp", "w"), ensure_ascii=False, indent=1)
+                    os.replace(p + ".tmp", p)
         return web.json_response(dict(ok=True, changed=sorted(changes)))
 
     async def episode_annotate(request):
@@ -274,6 +322,48 @@ async def main_async(a):
         os.replace(tmp, p)
         return web.json_response(dict(ok=True, events=a["events"]))
 
+    INTENT = ("", "intended", "probably", "unsure", "unintended")  # research line 2026-11-23
+
+    async def episode_segment(request):
+        """intent annotation of a time span (research line 2026-11-23/24): span + intent level from the participant's
+        own account, optionally tied to a gripper cycle. The level starts EMPTY (never pre-filled from the operational
+        class). Stored in annotations.json["segments"]; every change is logged with the old and new value."""
+        b = await request.json()
+        d = episode_path(DATA, b.get("id"))
+        p = os.path.join(d, "annotations.json")
+        try:
+            a = json.load(open(p))
+        except (OSError, ValueError):
+            a = dict(events=[], log=[])
+        segs = a.setdefault("segments", [])
+        s = b.get("seg") or {}
+        sid = str(s.get("sid") or "")
+        old = next((x for x in segs if x["sid"] == sid), None)
+        new = None
+        if b.get("action") == "set":
+            level = str(s.get("level") or "")
+            if level not in INTENT:
+                raise web.HTTPBadRequest(text="bad level")
+            t0, t1 = float(s["t0"]), float(s["t1"])
+            if t1 < t0:
+                t0, t1 = t1, t0
+            cyc = s.get("cycle")
+            new = dict(sid=sid or f"s{int(time.time() * 1000)}", t0=t0, t1=t1, level=level,
+                       note=str(s.get("note") or "")[:500], cycle=int(cyc) if cyc not in (None, "") else None,
+                       at=time.time())
+            if s.get("head") not in (None, ""):  # 2026-12-04: tied to a head movement of encoding.json (n = index + 1)
+                new["head"] = int(s["head"])
+        elif b.get("action") != "delete":
+            raise web.HTTPBadRequest(text="bad action")
+        segs[:] = [x for x in segs if x["sid"] != sid] + ([new] if new else [])
+        segs.sort(key=lambda x: x["t0"])
+        a["log"].append(dict(at=time.time(), action="segment_" + b.get("action"), sid=(new or old or {}).get("sid"),
+                             old=old, new=new))
+        tmp = p + ".tmp"
+        json.dump(a, open(tmp, "w"), ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+        return web.json_response(dict(ok=True, segments=segs))
+
     async def episode_trash(request):
         b = await request.json()
         d = episode_path(DATA, b.get("id"))
@@ -302,7 +392,7 @@ async def main_async(a):
                             duration=(m["t_end"] - m["t_start"]) if m.get("t_end") else None,
                             mb=round(sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d)) / 1e6, 1)))
         out.sort(key=lambda e: e["t_start"] or 0, reverse=True)
-        return web.json_response(dict(episodes=out))
+        return web.json_response(dict(episodes=SHOW.filter_trash(out, TRASH)))
 
     async def trash_restore(request):
         b = await request.json()
@@ -331,6 +421,9 @@ async def main_async(a):
                                                              b.get("cams") or ["head", "left", "right"],
                                                              bool(b.get("include_discarded"))))
 
+    async def api_encode(request):  # Part B encoding + reconstruction (encoding.py) as a background job
+        return await job_call(request, lambda b: jobs.encode(b.get("id"), b.get("basis"), b.get("sets"), b.get("why")))
+
     async def api_train(request):
         return await job_call(request, lambda b: jobs.train(b.get("dataset"), b.get("name"), b.get("steps", 20000),
                                                             b.get("batch", 8), b.get("cams") or []))
@@ -338,11 +431,49 @@ async def main_async(a):
     async def api_cancel(request):
         return await job_call(request, lambda b: jobs.cancel(b.get("id")))
 
+    # ---- Demo Day show mode (2026-12-09)
+    async def demo_get(_):
+        st = SHOW.state(); st.pop("periods", None)
+        return web.json_response(st)
+
+    async def demo_set(request):
+        b = await request.json()
+        kw = {k: b[k] for k in ("on", "greeting") if k in b}
+        if kw.get("greeting"):
+            episode_path(DATA, kw["greeting"])  # must exist
+            if SHOW.participant_of(os.path.join(DATA, kw["greeting"])) != "P00":
+                return web.json_response(dict(ok=False, error="打招呼动作只能用 P00 的录制"), status=400)
+        st = SHOW.set(**kw); st.pop("periods", None)
+        return web.json_response(dict(ok=True, **st))
+
+    def recording_now():
+        r = (src.state() or {}).get("rec") or {}
+        return bool(r.get("on"))
+
+    async def demo_purge_preview(_):
+        return web.json_response(dict(SHOW.purge_preview(), recording=recording_now()))
+
+    async def demo_purge(request):
+        b = await request.json()
+        if recording_now():
+            return web.json_response(dict(ok=False, error="正在录制：先结束录制再删除"), status=409)
+        try:
+            return web.json_response(dict(ok=True, **SHOW.purge(expect_count=b.get("count"))))
+        except ValueError as exc:
+            return web.json_response(dict(ok=False, error=str(exc)), status=409)
+
+    async def demo_timing(request):
+        b = await request.json()
+        SHOW.log_timing(str(b.get("episode", ""))[:120], float(b.get("seconds", 0)), b.get("ok"), b.get("note", ""))
+        return web.json_response(dict(ok=True))
+
     async def index(_):
         return web.FileResponse(os.path.join(WEB, "index.html"), headers={"Cache-Control": "no-store"})
 
     @web.middleware
     async def revalidate(request, handler):  # page code changes often: browsers must revalidate (not reuse stale js)
+        if request.path.startswith("/data/") and not SHOW.data_path_allowed(request.path[len("/data/"):]):
+            raise web.HTTPNotFound(text="not shown in show mode")  # show mode: no files of other sessions
         resp = await handler(request)
         if request.path.startswith("/web/") and "/vendor/" not in request.path:
             resp.headers["Cache-Control"] = "no-cache"
@@ -357,13 +488,20 @@ async def main_async(a):
     app.router.add_post("/api/episode/update", episode_update)
     app.router.add_post("/api/episode/trash", episode_trash)
     app.router.add_post("/api/episode/annotate", episode_annotate)
+    app.router.add_post("/api/episode/segment", episode_segment)
     app.router.add_get("/api/trash", trash_list)
     app.router.add_post("/api/trash/restore", trash_restore)
     app.router.add_post("/api/export", api_export)
+    app.router.add_post("/api/encode", api_encode)
     app.router.add_post("/api/train", api_train)
     app.router.add_post("/api/jobs/cancel", api_cancel)
-    app.router.add_get("/api/jobs", lambda _: web.json_response(dict(jobs=jobs.list_jobs())))
-    app.router.add_get("/api/datasets", lambda _: web.json_response(dict(datasets=jobs.datasets())))
+    app.router.add_get("/api/jobs", lambda _: web.json_response(dict(jobs=SHOW.filter_jobs(jobs.list_jobs()))))
+    app.router.add_get("/api/datasets", lambda _: web.json_response(dict(datasets=SHOW.filter_datasets(jobs.datasets()))))
+    app.router.add_get("/api/demo", demo_get)
+    app.router.add_post("/api/demo", demo_set)
+    app.router.add_get("/api/demo/purge", demo_purge_preview)
+    app.router.add_post("/api/demo/purge", demo_purge)
+    app.router.add_post("/api/demo/timing", demo_timing)
     os.makedirs(DATA, exist_ok=True)
     app.router.add_static("/data/", DATA)  # episode files for playback (csv, jsonl, mp4)
     app.router.add_static("/web/", WEB)

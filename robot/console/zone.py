@@ -68,6 +68,17 @@ class Kinematics:
             self.arms[side] = dict(chain=chain, root=first.find("parent").get("link"),
                                    tip=last.find("child").get("link"))
 
+    def points(self, side, pose_deg):
+        """origins of the joint frames (pan, lift, elbow, wrist flex, wrist roll) and the tool point, base frame"""
+        T, out = np.eye(4), []
+        for c, d in zip(self.arms[side]["chain"], pose_deg):
+            T = T @ c["T"]
+            out.append(T[:3, 3].copy())
+            R = np.eye(4); R[:3, :3] = _axis_angle(c["axis"], math.radians(c["sign"] * d + c["offset"]))
+            T = T @ R
+        out.append((T @ np.array([*TCP, 1.0]))[:3])
+        return out
+
     def tcp(self, side, pose_deg):
         """pose_deg: list of the 5 arm joints in pose degrees -> TCP (x, y, z) in the arm base frame, metres."""
         T = np.eye(4)
@@ -95,6 +106,72 @@ def save_zone(z):
     tmp = ZONE_FILE + ".tmp"
     json.dump(z, open(tmp, "w"), ensure_ascii=False, indent=1)
     os.replace(tmp, ZONE_FILE)
+
+
+_FRAMES = None
+
+
+def arm_frames(urdf=URDF):
+    """{side: 4x4} pose of each arm's base frame in the chassis frame, as the real robot is built: the URDF joint
+    origins plus the digital twin's corrections (web/twin_model.json joint_yaw_deg / joint_shift, 2026-11-10: the
+    URDF has the arm bases turned outward)."""
+    global _FRAMES
+    if _FRAMES is None:
+        root = ET.parse(urdf).getroot()
+        joints = {j.get("name"): j for j in root.findall("joint")}
+        tm = json.load(open(os.path.join(HERE, "web", "twin_model.json")))
+        kin = Kinematics(urdf)
+        out = {}
+        for side in ("left", "right"):
+            base = kin.arms[side]["root"]
+            j = next(x for x in joints.values() if x.find("child").get("link") == base)
+            o = j.find("origin")
+            P0 = np.array([float(v) for v in (o.get("xyz") or "0 0 0").split()])
+            R0 = _rpy(*[float(v) for v in (o.get("rpy") or "0 0 0").split()])
+            spec = tm.get("joint_yaw_deg", {}).get(j.get("name"), 0)
+            spec = {"deg": spec} if isinstance(spec, (int, float)) else spec
+            a = math.radians(spec.get("deg", 0)); q = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1]])
+            p = R0 @ np.array(spec.get("pivot_local", [0, 0, 0])) + P0 if spec.get("pivot_local") else P0
+            T = np.eye(4); T[:3, :3] = q @ R0
+            T[:3, 3] = q @ (P0 - p) + p + np.array(tm.get("joint_shift", {}).get(j.get("name"), [0, 0, 0]))
+            out[side] = T
+        _FRAMES = out
+    return _FRAMES
+
+
+def _seg_dist(p1, q1, p2, q2):
+    """shortest distance between segments p1-q1 and p2-q2"""
+    d1, d2, r = q1 - p1, q2 - p2, p1 - p2
+    a, e, f = d1 @ d1, d2 @ d2, d2 @ r
+    c, b = d1 @ r, d1 @ d2
+    den = a * e - b * b
+    s = min(1.0, max(0.0, (b * f - c * e) / den)) if den > 1e-12 else 0.0
+    t = (b * s + f) / e if e > 1e-12 else 0.0
+    if t < 0.0:
+        t, s = 0.0, min(1.0, max(0.0, -c / a)) if a > 1e-12 else 0.0
+    elif t > 1.0:
+        t, s = 1.0, min(1.0, max(0.0, (b - c) / a)) if a > 1e-12 else 0.0
+    return float(np.linalg.norm((p1 + d1 * s) - (p2 + d2 * t)))
+
+
+def arm_clearance(kin, pose_left, pose_right):
+    """smallest distance (m) between the two arms, each modelled as upper arm, forearm and hand segments
+    (centre lines - the links are about 3-4 cm thick), in the chassis frame (2026-11-26: two-arm guard)"""
+    F = arm_frames()
+    segs = {}
+    for side, pose in (("left", pose_left), ("right", pose_right)):
+        p = [(F[side] @ np.append(v, 1.0))[:3] for v in kin.points(side, pose)]
+        segs[side] = [(p[1], p[2]), (p[2], p[3]), (p[3], p[5])]  # lift->elbow, elbow->wrist, wrist->tool point
+    return min(_seg_dist(a0, a1, b0, b1) for a0, a1 in segs["left"] for b0, b1 in segs["right"])
+
+
+def zone_for_arm(zone, arm):
+    """the same tray zone expressed in another arm's base frame (2026-11-26: participants use both arms)"""
+    if not zone or zone.get("arm") == arm:
+        return zone
+    F = arm_frames()
+    c = np.linalg.inv(F[arm]) @ F[zone["arm"]] @ np.array(list(zone["center"]) + [1.0])
+    return dict(zone, arm=arm, center=[round(float(v), 4) for v in c[:3]], derived_from=zone["arm"])
 
 
 class ZoneTracker:

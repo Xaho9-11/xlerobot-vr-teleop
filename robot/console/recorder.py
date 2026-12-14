@@ -14,7 +14,7 @@ A LeRobot dataset is exported from these folders by a separate script, so the ra
 """
 import csv, json, os, re, time
 
-from zone import ZoneTracker
+from zone import ZoneTracker, zone_for_arm
 
 DATA = os.path.expanduser("~/fmp_data/sessions")
 
@@ -24,6 +24,23 @@ def write_meta_file(d, meta):
     with open(tmp, "w") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
     os.replace(tmp, os.path.join(d, "meta.json"))
+
+
+def final_version_of(sdir, scenario, exclude=None):
+    """version number of the episode marked final for this scenario in a session folder, if exactly one
+    (research line 2026-11-25: the record must show which version was chosen and which take is its repeat)"""
+    vers = []
+    for d in os.listdir(sdir) if os.path.isdir(sdir) else []:
+        p = os.path.join(sdir, d)
+        if exclude and os.path.realpath(p) == os.path.realpath(exclude):
+            continue
+        try:
+            m = json.load(open(os.path.join(p, "meta.json")))
+        except (OSError, ValueError):
+            continue
+        if m.get("scenario") == scenario and m.get("final") and not m.get("discarded") and not m.get("replay_of"):
+            vers.append(m.get("version"))
+    return vers[0] if len(vers) == 1 else None
 
 
 def slug(s, n=24):
@@ -77,8 +94,13 @@ class Recorder:
         rw.writerow(["t", "mode"] + [f"{j}.{k}" for j in self.joints for k in ("pos", "goal", "torque")]
                     + ["left_engaged", "right_engaged", "head_state"])
         self.ep = dict(dir=d, meta=meta, rf=rf, rw=rw, vf=open(os.path.join(d, "vr.jsonl"), "w"),
-                       ef=open(os.path.join(d, "events.jsonl"), "w"), auto=dict(moved=False, gripper_min={}, at_ready=False),
-                       zone=ZoneTracker(info["target_zone"]) if info.get("target_zone") else None)
+                       ef=open(os.path.join(d, "events.jsonl"), "w"), auto=dict(moved=False, gripper={}, at_ready=False),
+                       # one tracker per arm (2026-11-26: participants use both arms; the zone recorded with one
+                       # arm is transformed to the other, zone.zone_for_arm); events carry side=
+                       zone={s: ZoneTracker(zone_for_arm(info["target_zone"], s)) for s in ("left", "right")}
+                       if info.get("target_zone") else None)
+        if info.get("target_zone"):
+            meta["target_zone_by_arm"] = {s: t.z["center"] for s, t in self.ep["zone"].items()}
         self.write_meta()
         self.event("episode_start", "开始录制", source="auto")
         return d
@@ -116,6 +138,8 @@ class Recorder:
             return False
         ch = {k: bool(kw[k]) for k in ("final", "repeat_of_final", "discarded") if k in kw}
         ch.update({k: str(kw[k]) for k in ("reason", "style", "note") if kw.get(k) is not None})
+        if ch.get("repeat_of_final") and not t["meta"].get("repeat_of"):  # which version this take repeats
+            ch["repeat_of"] = final_version_of(os.path.dirname(t["dir"]), t["meta"].get("scenario"), t["dir"])
         self.write_meta(t, **ch)
         return True
 
@@ -131,16 +155,20 @@ class Recorder:
         self.ep["ef"].flush()
 
     def tick(self, mode, joints, engaged, head_state, ready_pose_deg=None, tcp=None):
-        """joints: name -> dict(pos, goal, torque) in pose degrees / gripper %. tcp: tool point of the target-zone
-        arm in its base frame (zone.py), None without a zone."""
+        """joints: name -> dict(pos, goal, torque) in pose degrees / gripper %. tcp: {side: tool point in that arm's
+        base frame} (zone.py), or one point for the zone's own arm; None without a zone."""
         if not self.ep:
             return
         now = time.time()
-        if self.ep["zone"] is not None:  # zone.py: hysteresis + dwell, first entry = 到达目标上方
-            for e in self.ep["zone"].update(now, tcp):
-                if e["kind"] == "target_arrive":
-                    self.ep["arrived"] = round(e["t"] - self.ep["meta"]["t_start"], 1)
-                self.event(e.pop("kind"), e.pop("label"), source="auto", **e)
+        if self.ep["zone"] is not None:  # zone.py: hysteresis + dwell, first entry = 到达目标上方 (per arm)
+            if tcp is not None and not isinstance(tcp, dict):
+                tcp = {self.ep["meta"]["target_zone"]["arm"]: tcp}
+            for side, tr in self.ep["zone"].items():
+                for e in tr.update(now, (tcp or {}).get(side)):
+                    if e["kind"] == "target_arrive" and self.ep.get("arrived") is None:
+                        self.ep["arrived"] = round(e["t"] - self.ep["meta"]["t_start"], 1)
+                    lbl = e.pop("label") + ("（左臂）" if side == "left" else "（右臂）")
+                    self.event(e.pop("kind"), lbl, source="auto", **e)
         row = [f"{now:.4f}", mode]
         for j in self.joints:
             v = joints.get(j) or {}
@@ -156,21 +184,28 @@ class Recorder:
 
     def auto_events(self, joints, engaged, ready):
         """part-a-session-protocol §8: start moving = first motion command (an arm engaged); release = gripper
-        opening command (goal up >= 15 % from its lowest since the episode start); back = arms within 5 deg of the
+        opening command; grip = gripper closing command (each 15 % from the extreme since the last change); back = arms within 5 deg of the
         ready pose after having moved."""
         a = self.ep["auto"]
         if not a["moved"] and any(engaged.values()):
             a["moved"] = True; a["at_ready"] = False
             self.event("motion_start", "开始移动", source="auto")
+        # gripper close / open commands (2026-11-24, research line: both become events; they bound the Reach /
+        # Approach and Place / Retreat phases). One state per side with a 15 % hysteresis: a command fires once
+        # when the goal has moved 15 % away from its extreme since the last change. (Before, the open event re-armed
+        # at the current value and a slow release from 0 to 60 % logged several opens.)
         for side in ("left", "right"):
             g = (joints.get(f"{side}_arm_gripper") or {}).get("goal")
             if g is None or not engaged.get(side):
                 continue
-            lo = min(a["gripper_min"].get(side, g), g)
-            a["gripper_min"][side] = lo
-            if g - lo >= 15:
+            st = a["gripper"].setdefault(side, dict(state=None, lo=g, hi=g))
+            st["lo"], st["hi"] = min(st["lo"], g), max(st["hi"], g)
+            if st["state"] != "closed" and st["hi"] - g >= 15:
+                self.event("gripper_close", "夹爪闭合", source="auto", side=side, goal=round(g, 1))
+                st.update(state="closed", lo=g, hi=g)
+            elif st["state"] != "open" and g - st["lo"] >= 15:
                 self.event("gripper_open", "夹爪张开", source="auto", side=side, goal=round(g, 1))
-                a["gripper_min"][side] = g  # re-arm after the next closing
+                st.update(state="open", lo=g, hi=g)
         if a["moved"] and ready:
             arm = [j for j in ready if j in joints and joints[j].get("pos") is not None and joints[j].get("torque")]
             near = arm and all(abs(joints[j]["pos"] - ready[j]) < 5 for j in arm)
